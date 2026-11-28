@@ -1,0 +1,30 @@
+# Test 7: the game hosts inside a puzzle (net host-dev 27720); this fake guest moves its
+# cursor, then holds the button and drags from (3.5,3.5) to (9,8) and keeps holding while the
+# driver takes a screenshot. The game's own cursor must be relayed to us.
+expect ^ENTER 1 0 \S+ 5000
+send CUR 1 P 8.500 8.500 0
+wait 400
+send CUR 1 P 3.500 3.500 1
+wait 60
+send CUR 1 P 4.300 3.900 1
+wait 60
+send CUR 1 P 5.200 4.700 1
+wait 60
+send CUR 1 P 6.100 5.600 1
+wait 60
+send CUR 1 P 7.000 6.400 1
+wait 60
+send CUR 1 P 8.000 7.200 1
+wait 60
+send CUR 1 P 9.000 8.000 1
+# hold (keepalive) while the screenshot is taken
+wait 1500
+send CUR 1 P 9.000 8.000 1
+wait 1500
+send CUR 1 P 9.000 8.000 1
+wait 1500
+send CUR 1 P 9.000 8.000 1
+wait 1500
+send CUR 1 P 9.000 8.000 0
+expect ^CURS 0 1 [PMN] 3000
+wait 500

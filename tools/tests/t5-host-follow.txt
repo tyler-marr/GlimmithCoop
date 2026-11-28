@@ -1,0 +1,6 @@
+# Test 5: the game hosts (net host-dev 27710) and starts on the map. The driver then opens
+# puzzle 0763, makes one local move, and closes the puzzle.
+expect ^WELCOME 1 \S+ 1 0 3000
+expect ^ENTER 2 0 AGeri/Puzzles/Zone2/3-all-regions-same/0763\.puz \S+ 30000
+expect ^ORDER 2 1 0 0 G 15000
+expect ^EXIT 2 15000

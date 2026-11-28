@@ -1,0 +1,1945 @@
+// GlimmithCoopNative: C++ side of the GlimmithCoop co-op mod.
+//
+// Current stage: development tooling. Exposes a test bridge (named pipe, see bridge.hpp and
+// tools/gcoop.ps1) to read the live puzzle state, apply moves through the game's own code,
+// call game functions, and run memory/watchpoint probes. Log lines are prefixed [GCoopN].
+
+#define NOMINMAX
+#include <Windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <DynamicOutput/DynamicOutput.hpp>
+#include <Mod/CppUserModBase.hpp>
+#include <Unreal/CoreUObject/UObject/Class.hpp>
+#include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
+#include <Unreal/CoreUObject/UObject/UnrealType.hpp>
+#include <Unreal/FText.hpp>
+#include <Unreal/Property/FEnumProperty.hpp>
+#include <Unreal/Hooks/Hooks.hpp>
+#include <Unreal/NameTypes.hpp>
+#include <Unreal/UObject.hpp>
+#include <Unreal/UObjectGlobals.hpp>
+
+#include "bridge.hpp"
+#include "game.hpp"
+#include "hook.hpp"
+#include "hud.hpp"
+#include "net.hpp"
+#include "probe.hpp"
+#include "session.hpp"
+#include "steam.hpp"
+
+using namespace RC;
+using namespace RC::Unreal;
+
+namespace
+{
+    constexpr size_t kGridObjectSize = 0x7C0;    // UPuzzleGrid
+    constexpr size_t kWidgetObjectSize = 0x4B0;  // WBP_PuzzleGrid_C
+    constexpr size_t kCubePuzzleDirectory = 0x308;
+    constexpr size_t kCubePuzzleFile = 0x318;
+
+    std::string narrow(const std::wstring& w)
+    {
+        if (w.empty()) return {};
+        const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+        std::string s(n, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+        return s;
+    }
+
+    std::wstring widen(const std::string& s)
+    {
+        if (s.empty()) return {};
+        const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+        std::wstring w(n, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+        return w;
+    }
+
+    std::string hex(uint64_t v)
+    {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(v));
+        return buf;
+    }
+
+    std::string read_fstring(const void* obj, size_t offset)
+    {
+        auto chars = game::read_tarray<wchar_t>(obj, offset);
+        while (!chars.empty() && chars.back() == L'\0') chars.pop_back();
+        return narrow(std::wstring(chars.begin(), chars.end()));
+    }
+
+    UObject* ptr_prop(UObject* obj, const CharType* name)
+    {
+        if (!obj) return nullptr;
+        auto** p = obj->GetValuePtrByPropertyNameInChain<UObject*>(name);
+        return p ? *p : nullptr;
+    }
+
+    UObject* puzzle_ui() { return UObjectGlobals::FindFirstOf(STR("PuzzleUIWidget")); }
+    // The open puzzle, tracked from BPI_OnEnter/BPI_OnExit (the UI object outlives the puzzle,
+    // so PuzzleUIWidget.CurrentPuzzleCube alone can't tell whether a puzzle is open).
+    UObject* g_open_cube = nullptr;
+    UObject* current_cube() { return g_open_cube; }
+    UObject* current_grid() { return ptr_prop(current_cube(), STR("PuzzleGrid")); }
+    UObject* current_grid_widget() { return ptr_prop(puzzle_ui(), STR("PuzzleGridWidget")); }
+
+    std::string json_lines(const std::vector<std::string>& lines)
+    {
+        std::string out = "[";
+        for (size_t i = 0; i < lines.size(); ++i)
+        {
+            if (i) out += ",";
+            out += gcoop::json_str(lines[i]);
+        }
+        return out + "]";
+    }
+
+    int to_int(const std::string& s)
+    {
+        return static_cast<int>(std::stol(s, nullptr, 0));
+    }
+
+    // 2D array struct used by UPuzzleGrid: TArray (0x10), int32 at +0x10, int32 row stride at +0x14.
+    int32_t stride_of(const void* grid, size_t array_offset)
+    {
+        return game::read<int32_t>(reinterpret_cast<uintptr_t>(grid) + array_offset + 0x14);
+    }
+
+    // Resolve an object reference used by bridge commands:
+    //   "null" | "0x<address>" | "/Path/To.Object" (StaticFindObject) | "<ClassName>" (FindFirstOf)
+    UObject* resolve_object(const std::string& ref)
+    {
+        if (ref == "null") return nullptr;
+        if (ref.rfind("0x", 0) == 0) return reinterpret_cast<UObject*>(std::stoull(ref, nullptr, 16));
+        if (!ref.empty() && ref[0] == '/') return UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr, widen(ref).c_str());
+        return UObjectGlobals::FindFirstOf(widen(ref));
+    }
+
+    std::string object_name(UObject* o)
+    {
+        return o ? narrow(o->GetFullName()) : std::string("null");
+    }
+
+    // All live instances of a native class and its Blueprint subclasses (skips class defaults).
+    // FindAllOf matches exact class names only, so it misses BP subclasses like PuzzleCube_C.
+    std::vector<UObject*> all_instances_of(const CharType* native_class_path)
+    {
+        std::vector<UObject*> out;
+        auto* cls = UObjectGlobals::StaticFindObject<UClass*>(nullptr, nullptr, native_class_path);
+        if (!cls) return out;
+        UObjectGlobals::ForEachUObject([&](UObject* o, int32, int32) {
+            if (o && o->IsA(cls) && o->GetName().rfind(STR("Default__"), 0) != 0) out.push_back(o);
+            return LoopAction::Continue;
+        });
+        return out;
+    }
+
+    std::string puzzle_path(UObject* cube)
+    {
+        return read_fstring(cube, kCubePuzzleDirectory) + "/" + read_fstring(cube, kCubePuzzleFile);
+    }
+
+    std::string base64_encode(const std::vector<uint8_t>& in)
+    {
+        static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        out.reserve((in.size() + 2) / 3 * 4);
+        for (size_t i = 0; i < in.size(); i += 3)
+        {
+            const uint32_t n = (in[i] << 16) | ((i + 1 < in.size() ? in[i + 1] : 0) << 8) | (i + 2 < in.size() ? in[i + 2] : 0);
+            out += t[(n >> 18) & 63];
+            out += t[(n >> 12) & 63];
+            out += i + 1 < in.size() ? t[(n >> 6) & 63] : '=';
+            out += i + 2 < in.size() ? t[n & 63] : '=';
+        }
+        return out;
+    }
+
+    std::vector<uint8_t> base64_decode(const std::string& in)
+    {
+        auto val = [](char c) -> int {
+            if (c >= 'A' && c <= 'Z') return c - 'A';
+            if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+            if (c >= '0' && c <= '9') return c - '0' + 52;
+            if (c == '+') return 62;
+            if (c == '/') return 63;
+            return -1;
+        };
+        std::vector<uint8_t> out;
+        uint32_t buf = 0;
+        int bits = 0;
+        for (char c : in)
+        {
+            const int v = val(c);
+            if (v < 0) continue;
+            buf = (buf << 6) | v;
+            bits += 6;
+            if (bits >= 8)
+            {
+                bits -= 8;
+                out.push_back(static_cast<uint8_t>((buf >> bits) & 0xFF));
+            }
+        }
+        return out;
+    }
+
+    // Calls SetText(FText) on a UTextBlock. The FText is made by the game itself
+    // (KismetTextLibrary.Conv_StringToText) and handed over bitwise; we never construct or destroy
+    // an FText ourselves. (Building one with UE4SS's FText and destroying it corrupted the game's
+    // heap, 2026-11-29.) Leaks one small text reference per call, which is fine for menu labels.
+    // If label_owner is given, its FText "Label" property is also set (menu buttons rebuild their
+    // text from Label when first shown, which would otherwise overwrite SetText).
+    std::map<std::wstring, std::vector<uint8_t>> m_text_cache;
+    UObject* m_label_font = nullptr;
+    // Overlay style (tunable at runtime with overlay-style).
+    float m_trail_thick = 8.0f, m_cursor_thick = 8.0f;
+    int32_t m_font_size = 24;
+
+    // A game-made FText's bytes for a string (see set_text_block). Cached; never freed.
+    const std::vector<uint8_t>& game_text(const std::wstring& text)
+    {
+        auto it = m_text_cache.find(text);
+        if (it != m_text_cache.end()) return it->second;
+        auto& out = m_text_cache[text];
+        auto* lib = resolve_object("/Script/Engine.Default__KismetTextLibrary");
+        auto* conv_fn = lib ? lib->GetFunctionByNameInChain(STR("Conv_StringToText")) : nullptr;
+        if (!conv_fn) return out;
+        std::vector<uint64_t> storage(static_cast<size_t>(conv_fn->GetParmsSize()) / 8 + 2, 0);
+        auto* buf = reinterpret_cast<uint8_t*>(storage.data());
+        FProperty *in_prop = nullptr, *ret_prop = nullptr;
+        for (FProperty* p : TFieldRange<FProperty>(conv_fn, EFieldIterationFlags::None))
+        {
+            if (p->HasAnyPropertyFlags(CPF_ReturnParm)) ret_prop = p;
+            else if (p->HasAnyPropertyFlags(CPF_Parm)) in_prop = p;
+        }
+        if (!in_prop || !ret_prop) return out;
+        auto* str = new (buf + in_prop->GetOffset_ForInternal()) FString(text.c_str());
+        lib->ProcessEvent(conv_fn, buf);
+        str->~FString();
+        out.assign(buf + ret_prop->GetOffset_ForInternal(), buf + ret_prop->GetOffset_ForInternal() + ret_prop->GetSize());
+        return out;
+    }
+
+    // Fonts loaded by the game (UFont), for labels. Picked by index (overlay-style font=N).
+    std::vector<UObject*> loaded_fonts() { return all_instances_of(STR("/Script/Engine.Font")); }
+    UObject* label_font()
+    {
+        if (!m_label_font)
+        {
+            auto fonts = loaded_fonts();
+            // The game's UI font (a runtime composite font; distance-field fonts don't draw here).
+            for (auto* f : fonts)
+                if (f->GetFullName().find(STR("UI_ReadableFonts")) != StringType::npos) { m_label_font = f; break; }
+            if (!m_label_font && !fonts.empty()) m_label_font = fonts[0];
+        }
+        return m_label_font;
+    }
+
+    void set_text_block(UObject* text_block, const std::wstring& text, UObject* label_owner = nullptr)
+    {
+        if (!text_block) return;
+        auto* set_fn = text_block->GetFunctionByNameInChain(STR("SetText"));
+        auto* lib = resolve_object("/Script/Engine.Default__KismetTextLibrary");
+        auto* conv_fn = lib ? lib->GetFunctionByNameInChain(STR("Conv_StringToText")) : nullptr;
+        if (!set_fn || !conv_fn) return;
+
+        std::vector<uint64_t> conv_storage(static_cast<size_t>(conv_fn->GetParmsSize()) / 8 + 2, 0);
+        auto* conv_buf = reinterpret_cast<uint8_t*>(conv_storage.data());
+        FProperty* in_prop = nullptr;
+        FProperty* ret_prop = nullptr;
+        for (FProperty* p : TFieldRange<FProperty>(conv_fn, EFieldIterationFlags::None))
+        {
+            if (p->HasAnyPropertyFlags(CPF_ReturnParm)) ret_prop = p;
+            else if (p->HasAnyPropertyFlags(CPF_Parm)) in_prop = p;
+        }
+        if (!in_prop || !ret_prop) return;
+        auto* str = new (conv_buf + in_prop->GetOffset_ForInternal()) FString(text.c_str());
+        lib->ProcessEvent(conv_fn, conv_buf);
+        str->~FString();
+        if (label_owner)
+        {
+            // Hand the game-made FText's reference to Label (its old value is leaked, never freed
+            // by us). SetText below makes its own copy.
+            if (auto* label = label_owner->GetValuePtrByPropertyNameInChain<uint8_t>(STR("Label")))
+                std::memcpy(label, conv_buf + ret_prop->GetOffset_ForInternal(), ret_prop->GetSize());
+        }
+
+        std::vector<uint64_t> set_storage(static_cast<size_t>(set_fn->GetParmsSize()) / 8 + 2, 0);
+        auto* set_buf = reinterpret_cast<uint8_t*>(set_storage.data());
+        for (FProperty* p : TFieldRange<FProperty>(set_fn, EFieldIterationFlags::None))
+        {
+            if (p->HasAnyPropertyFlags(CPF_Parm) && !p->HasAnyPropertyFlags(CPF_ReturnParm))
+            {
+                std::memcpy(set_buf + p->GetOffset_ForInternal(), conv_buf + ret_prop->GetOffset_ForInternal(), p->GetSize());
+                break;
+            }
+        }
+        text_block->ProcessEvent(set_fn, set_buf);
+    }
+
+    // Calls obj->fn(object args by parameter name) and returns its UObject* return value (or null).
+    UObject* call_obj(UObject* obj, const CharType* fn_name, std::initializer_list<std::pair<const CharType*, UObject*>> args = {})
+    {
+        if (!obj) return nullptr;
+        auto* fn = obj->GetFunctionByNameInChain(fn_name);
+        if (!fn) return nullptr;
+        std::vector<uint64_t> storage(static_cast<size_t>(fn->GetParmsSize()) / 8 + 2, 0);
+        auto* buf = reinterpret_cast<uint8_t*>(storage.data());
+        FProperty* ret = nullptr;
+        for (FProperty* p : TFieldRange<FProperty>(fn, EFieldIterationFlags::None))
+        {
+            if (p->HasAnyPropertyFlags(CPF_ReturnParm)) ret = p;
+            for (const auto& [name, value] : args)
+                if (p->GetName() == name) *reinterpret_cast<UObject**>(buf + p->GetOffset_ForInternal()) = value;
+        }
+        obj->ProcessEvent(fn, buf);
+        return ret ? *reinterpret_cast<UObject**>(buf + ret->GetOffset_ForInternal()) : nullptr;
+    }
+
+    UObject* find_cube_by_path(const std::string& path)
+    {
+        for (auto* c : all_instances_of(STR("/Script/Geri.PuzzleCube")))
+            if (puzzle_path(c) == path) return c;
+        return nullptr;
+    }
+
+    // Calls obj->fn(args...) through ProcessEvent, converting text args to the parameter types.
+    // Supports int, float, bool, byte/enum, FString, FName and object parameters; returns the
+    // return value and out-params as JSON. Struct parameters are not supported.
+    std::string invoke(UObject* obj, UFunction* fn, const std::vector<std::string>& args)
+    {
+        const int32_t parms_size = fn->GetParmsSize();
+        std::vector<uint64_t> storage(static_cast<size_t>(parms_size) / 8 + 2, 0);
+        auto* buf = reinterpret_cast<uint8_t*>(storage.data());
+        std::vector<FProperty*> strings_to_free;
+
+        size_t next_arg = 0;
+        for (FProperty* p : TFieldRange<FProperty>(fn, EFieldIterationFlags::None))
+        {
+            if (!p->HasAnyPropertyFlags(CPF_Parm)) continue;
+            const bool is_return = p->HasAnyPropertyFlags(CPF_ReturnParm);
+            const bool is_out_only = p->HasAnyPropertyFlags(CPF_OutParm) && !p->HasAnyPropertyFlags(CPF_ConstParm) &&
+                                     !p->HasAnyPropertyFlags(CPF_ReferenceParm);
+            void* where = buf + p->GetOffset_ForInternal();
+            if (p->IsA<FStrProperty>())
+            {
+                new (where) FString();
+                strings_to_free.push_back(p);
+            }
+            if (is_return || is_out_only) continue;
+            if (next_arg >= args.size())
+            {
+                for (auto* s : strings_to_free) static_cast<FString*>(static_cast<void*>(buf + s->GetOffset_ForInternal()))->~FString();
+                return gcoop::json_error("missing argument for parameter " + narrow(p->GetName()));
+            }
+            const std::string& a = args[next_arg++];
+            if (p->IsA<FIntProperty>()) *static_cast<int32_t*>(where) = to_int(a);
+            else if (p->IsA<FFloatProperty>()) *static_cast<float*>(where) = std::stof(a);
+            else if (p->IsA<FBoolProperty>()) static_cast<FBoolProperty*>(p)->SetPropertyValue(where, a == "true" || a == "1");
+            else if (p->IsA<FByteProperty>() || p->IsA<FEnumProperty>()) *static_cast<uint8_t*>(where) = static_cast<uint8_t>(to_int(a));
+            else if (p->IsA<FStrProperty>()) *static_cast<FString*>(where) = FString(widen(a).c_str());
+            else if (p->IsA<FNameProperty>()) *static_cast<FName*>(where) = FName(widen(a).c_str(), FNAME_Add);
+            else if (p->IsA<FObjectProperty>()) *static_cast<UObject**>(where) = resolve_object(a);
+            else
+            {
+                for (auto* s : strings_to_free) static_cast<FString*>(static_cast<void*>(buf + s->GetOffset_ForInternal()))->~FString();
+                return gcoop::json_error("unsupported parameter type for " + narrow(p->GetName()));
+            }
+        }
+
+        obj->ProcessEvent(fn, buf);
+
+        std::string out = "{\"ok\":true,\"object\":" + gcoop::json_str(object_name(obj)) + ",\"outputs\":{";
+        bool first = true;
+        for (FProperty* p : TFieldRange<FProperty>(fn, EFieldIterationFlags::None))
+        {
+            if (!p->HasAnyPropertyFlags(CPF_ReturnParm | CPF_OutParm)) continue;
+            const void* where = buf + p->GetOffset_ForInternal();
+            std::string v;
+            if (p->IsA<FIntProperty>()) v = std::to_string(*static_cast<const int32_t*>(where));
+            else if (p->IsA<FFloatProperty>()) v = std::to_string(*static_cast<const float*>(where));
+            else if (p->IsA<FBoolProperty>()) v = static_cast<FBoolProperty*>(p)->GetPropertyValue(where) ? "true" : "false";
+            else if (p->IsA<FByteProperty>() || p->IsA<FEnumProperty>()) v = std::to_string(*static_cast<const uint8_t*>(where));
+            else if (p->IsA<FStrProperty>()) v = gcoop::json_str(read_fstring(where, 0));
+            else if (p->IsA<FNameProperty>()) v = gcoop::json_str(narrow(static_cast<const FName*>(where)->ToString()));
+            else if (p->IsA<FObjectProperty>()) v = gcoop::json_str(object_name(*static_cast<UObject* const*>(where)));
+            else v = "\"<unsupported type>\"";
+            if (!first) out += ",";
+            first = false;
+            out += gcoop::json_str(narrow(p->GetName())) + ":" + v;
+        }
+        for (auto* s : strings_to_free) static_cast<FString*>(static_cast<void*>(buf + s->GetOffset_ForInternal()))->~FString();
+        return out + "}}";
+    }
+} // namespace
+
+class GlimmithCoopNative : public CppUserModBase
+{
+    gcoop::GameThreadQueue m_queue;
+    gcoop::TestBridge m_bridge{m_queue};
+    DWORD m_game_thread{0};
+
+    std::vector<FName> m_events;
+    std::mutex m_journal_mutex;
+    std::deque<std::string> m_journal;  // recent puzzle events, newest last
+    uint64_t m_journal_seq{0};
+
+    probe::Snapshot m_snapshot;
+    bool m_have_snapshot{false};
+
+    std::map<std::string, std::vector<std::vector<uint8_t>>> m_snaps; // grid-snap test command
+
+    // Co-op buttons added to the pause menu (WBP_EscapeMenu): Host / Invite / Leave.
+    enum class MenuAction { Host, Invite, Leave };
+    struct MenuButton
+    {
+        UObject* widget;
+        MenuAction action;
+    };
+    FName m_fn_menu_opened{};
+    FName m_fn_menu_click{};
+    UObject* m_menu_owner{nullptr};        // the escape menu our buttons live in
+    std::vector<MenuButton> m_menu_buttons;
+    bool m_invite_after_host{false};
+    int m_menu_state{0}; // 0 none, 1 client, 2 host (last state the buttons were set for)
+
+    // ---- other players' cursors, drawn on the HUD ----
+    FName m_fn_draw_hud{};
+    hud::HudPainter m_painter;
+    UObject* m_painter_hud{nullptr};
+    // Puzzle cursors are painted inside the grid widget's OnPaint (the game never runs the HUD's
+    // draw hook). We switch on the widget's bHasScriptImplementedPaint so the engine calls it.
+    FName m_fn_on_paint{};
+    hud::WidgetPainter m_wpainter;
+    void* m_paint_enabled_widget{nullptr};
+    hud::ParamCall m_get_mouse, m_viewport_size, m_project, m_hit_cursor;
+    UObject* m_calls_pc{nullptr};
+    size_t m_hit_location_offset{SIZE_MAX};
+    uint64_t m_last_cursor_ms{0};
+    std::string m_last_cursor_payload;
+    // Widget-local pixels -> screen pixels, learned from the local mouse (two far-apart samples
+    // per axis). Falls back to "widget scaled to viewport height, centred".
+    struct Calib
+    {
+        void* widget{nullptr};
+        bool have_x{false}, have_y{false};
+        float lx0{}, sx0{}, lx1{}, sx1{};
+        float ly0{}, sy0{}, ly1{}, sy1{};
+    } m_calib;
+
+    // "catch-grid-load": arm a watchpoint on the first PuzzleGrid constructed (finds the loader).
+    std::atomic<bool> m_catch_grid_load{false};
+    std::atomic<uintptr_t> m_caught_grid{0};
+
+    // State for the "enter" command's simulated click (see pump_enter).
+    UObject* m_enter_cube{nullptr};
+    uint64_t m_enter_started{0};
+    int m_enter_phase{0};  // 0 = press pending, 1 = release pending, 2 = holding focus
+    bool m_pumping{false}; // game thread only
+
+    hook::Inline m_cursor_hook;
+    hook::Inline m_press_hook;
+    hook::Inline m_release_hook;
+    hook::Inline m_undo_hook;
+    hook::Inline m_redo_hook;
+    actions::Recorder m_recorder;
+    std::unique_ptr<session::Session> m_session;
+
+    // Steam
+    bool m_steam_ok{false};
+    std::string m_steam_error;
+    std::unique_ptr<steam::Lobby> m_lobby;
+    std::string m_net_note;                // last lobby/connection message for status
+    uint64_t m_connect_lobby_at_start{0};  // from +connect_lobby on the command line
+    uint64_t m_started_ms{0};
+    uint64_t m_last_net_ms{0};
+
+  public:
+    GlimmithCoopNative()
+    {
+        ModName = STR("GlimmithCoopNative");
+        ModVersion = STR("0.8-cursors");
+        ModDescription = STR("Co-op sync for The Artisan of Glimmith");
+        ModAuthors = STR("GlimmithCoop");
+    }
+
+    ~GlimmithCoopNative() override
+    {
+        m_bridge.stop();
+        if (m_session) m_session->leave();
+        game::g_recorder = nullptr;
+        hook::uninstall(m_redo_hook);
+        hook::uninstall(m_undo_hook);
+        hook::uninstall(m_release_hook);
+        hook::uninstall(m_press_hook);
+        hook::uninstall(m_cursor_hook);
+        if (m_game_thread && probe::armed_address()) probe::disarm(m_game_thread);
+        probe::uninstall();
+    }
+
+    auto on_unreal_init() -> void override
+    {
+        const bool native_ok = game::init();
+        if (native_ok)
+            Output::send<LogLevel::Verbose>(STR("[GCoopN] native game functions verified\n"));
+        else
+            Output::send<LogLevel::Warning>(STR("[GCoopN] signature mismatch at {:#x}: game build changed, native moves disabled\n"), game::g_bad_rva);
+
+        probe::install();
+
+        if (native_ok)
+        {
+            // Hook the grid widget's mouse->cursor update so replayed input can supply positions.
+            const bool hooked = hook::install(m_cursor_hook, game::g_base + game::kRvaCursorUpdate, game::kCursorUpdateStolen,
+                                              reinterpret_cast<void*>(&game::cursor_update_detour));
+            if (hooked) game::g_cursor_update_original = m_cursor_hook.trampoline;
+            // Hook press/release to capture the local player's gestures.
+            const bool hp = hook::install(m_press_hook, game::g_base + game::kRvaPointerPress, game::kPressStolen,
+                                          reinterpret_cast<void*>(&game::press_detour));
+            if (hp) game::g_press_original = m_press_hook.trampoline;
+            const bool hr = hook::install(m_release_hook, game::g_base + game::kRvaPointerRelease, game::kReleaseStolen,
+                                          reinterpret_cast<void*>(&game::release_detour));
+            if (hr) game::g_release_original = m_release_hook.trampoline;
+            // Hook grid undo/redo to capture every path (buttons, keys, drawing undo).
+            const bool hu = hook::install(m_undo_hook, game::g_base + game::kRvaGridUndo, game::kUndoRedoStolen,
+                                          reinterpret_cast<void*>(&game::undo_detour));
+            if (hu) game::g_undo_original = m_undo_hook.trampoline;
+            const bool hd = hook::install(m_redo_hook, game::g_base + game::kRvaGridRedo, game::kUndoRedoStolen,
+                                          reinterpret_cast<void*>(&game::redo_detour));
+            if (hd) game::g_redo_original = m_redo_hook.trampoline;
+            if (hooked && hp && hr && hu && hd) game::g_recorder = &m_recorder;
+            Output::send<LogLevel::Verbose>(STR("[GCoopN] hooks: cursor {} press {} release {} undo {} redo {}\n"), hooked, hp, hr, hu, hd);
+        }
+
+        const CharType* names[] = {
+            STR("BPI_OnEnter"), STR("BPI_OnExit"), STR("BPI_OnBorderPlaced"), STR("BPI_OnBorderUnplaced"),
+            STR("BPI_OnBorderErased"), STR("BPI_OnBorderUnerased"), STR("BPI_OnCellColorChanged"),
+            STR("BPI_OnUndo"), STR("BPI_OnRestart"), STR("BPI_OnPuzzleSolved"), STR("BPI_ClearNotesSFX"),
+        };
+        for (auto* n : names) m_events.emplace_back(n, FNAME_Add);
+        m_fn_menu_opened = FName(STR("BP_EscapeMenuOpened"), FNAME_Add);
+        m_fn_draw_hud = FName(STR("ReceiveDrawHUD"), FNAME_Add);
+        m_fn_on_paint = FName(STR("OnPaint"), FNAME_Add);
+        m_fn_menu_click = FName(STR("BndEvt__WBP_MenuButton_Button_109_K2Node_ComponentBoundEvent_2_OnButtonClickedEvent__DelegateSignature"), FNAME_Add);
+
+        Hook::RegisterProcessEventPostCallback(
+            [this](Hook::TCallbackIterationData<void>&, UObject* context, UFunction* function, void* parms) {
+                // ProcessEvent runs constantly on the game thread: use it as our game-thread pump.
+                m_game_thread = GetCurrentThreadId();
+                // Work run from here calls back into ProcessEvent, which re-enters this hook;
+                // never pump recursively (that overflowed the stack once).
+                if (!m_pumping)
+                {
+                    m_pumping = true;
+                    m_queue.drain();
+                    if (m_enter_cube) pump_enter();
+                    // Networking at most every 10 ms (this hook fires thousands of times a frame).
+                    const uint64_t now_ms = GetTickCount64();
+                    if (now_ms - m_last_net_ms >= 10)
+                    {
+                        m_last_net_ms = now_ms;
+                        net_tick(now_ms);
+                    }
+                    m_pumping = false;
+                }
+                if (!function) return;
+                const FName fn = function->GetFName();
+                if (fn == m_fn_on_paint)
+                {
+                    if (context && context == m_paint_enabled_widget && parms) paint_puzzle_overlay(context, function, parms);
+                    else if (context && context == m_map_overlay && parms) paint_map_overlay(function, parms);
+                    return;
+                }
+                if (fn == m_fn_draw_hud)
+                {
+                    draw_overlay(context); // still inside AHUD::DrawHUD: the canvas is valid
+                    return;
+                }
+                if (fn == m_fn_menu_opened)
+                {
+                    m_queue.post([this, context] { inject_menu_buttons(context); });
+                    return;
+                }
+                if (fn == m_fn_menu_click)
+                {
+                    for (const auto& b : m_menu_buttons)
+                        if (b.widget == context)
+                        {
+                            const MenuAction act = b.action;
+                            m_queue.post([this, act] { on_menu_button(act); });
+                        }
+                    return;
+                }
+                if (std::find(m_events.begin(), m_events.end(), fn) == m_events.end()) return;
+                const std::string name = narrow(function->GetName());
+                if (name == "BPI_OnEnter")
+                {
+                    g_open_cube = context;
+                    const std::string path = puzzle_path(context);
+                    m_queue.post([this, path] { if (m_session) m_session->on_local_enter(path); });
+                }
+                else if (name == "BPI_OnExit" && context == g_open_cube)
+                {
+                    g_open_cube = nullptr;
+                    game::g_undo_floor_grid = nullptr;
+                    m_queue.post([this] { if (m_session) m_session->on_local_exit(); });
+                }
+                record_event(name);
+            },
+            {false, true, STR("GlimmithCoopNative"), STR("GamePump")});
+
+        m_started_ms = GetTickCount64();
+        m_steam_ok = steam::load(m_steam_error);
+        if (m_steam_ok)
+        {
+            Output::send<LogLevel::Verbose>(STR("[GCoopN] steam: {} ({})\n"), widen(steam::my_name()), steam::my_id());
+            setup_lobby();
+            m_connect_lobby_at_start = connect_lobby_from_command_line();
+        }
+        else
+        {
+            Output::send<LogLevel::Warning>(STR("[GCoopN] steam unavailable: {}\n"), widen(m_steam_error));
+        }
+        m_session = std::make_unique<session::Session>(make_game_api(), m_steam_ok ? steam::my_name() : std::string("player"));
+        static const FName puzzle_grid_name(STR("PuzzleGrid"), FNAME_Add);
+        Hook::RegisterStaticConstructObjectPostCallback(
+            [this](auto& data, const FStaticConstructObjectParameters&) {
+                if (!m_catch_grid_load) return;
+                UObject* obj = data.GetCurrentResolvedReturnValue();
+                if (!obj || !obj->GetClassPrivate() || !(obj->GetClassPrivate()->GetNamePrivate() == puzzle_grid_name)) return;
+                if (!m_catch_grid_load.exchange(false)) return;
+                const uintptr_t addr = reinterpret_cast<uintptr_t>(obj) + game::grid_off::kEdgesH + 8; // TArray Num
+                m_caught_grid = reinterpret_cast<uintptr_t>(obj);
+                probe::arm(GetCurrentThreadId(), addr);
+                if (m_game_thread && m_game_thread != GetCurrentThreadId()) probe::arm(m_game_thread, addr);
+            },
+            {false, true, STR("GlimmithCoopNative"), STR("CatchGridLoad")});
+
+        register_commands();
+        m_bridge.start();
+        Output::send<LogLevel::Verbose>(STR("[GCoopN] ready; test bridge on \\\\.\\pipe\\GlimmithCoopTest\n"));
+    }
+
+  private:
+    // ---------------- cursors ----------------
+
+    void bind_pc_calls(UObject* pc)
+    {
+        if (!pc || pc == m_calls_pc) return;
+        m_calls_pc = pc;
+        m_get_mouse.bind(pc, STR("GetMousePosition"));
+        m_viewport_size.bind(pc, STR("GetViewportSize"));
+        m_project.bind(pc, STR("ProjectWorldLocationToScreen"));
+        m_hit_cursor.bind(pc, STR("GetHitResultUnderCursorByChannel"));
+        m_hit_location_offset = SIZE_MAX;
+        if (auto* hp = m_hit_cursor.prop(STR("HitResult")))
+        {
+            UScriptStruct* script_struct = static_cast<FStructProperty*>(hp)->GetStruct(); // TObjectPtr -> raw
+            auto* st = reinterpret_cast<UStruct*>(script_struct);
+            for (FProperty* f : TFieldRange<FProperty>(st, EFieldIterationFlags::IncludeSuper))
+                if (f->GetName() == STR("Location")) m_hit_location_offset = f->GetOffset_ForInternal();
+        }
+    }
+
+    bool mouse_screen(float& x, float& y)
+    {
+        if (!m_calls_pc || !m_get_mouse.ok()) return false;
+        m_get_mouse.clear();
+        m_get_mouse.call(m_calls_pc);
+        x = m_get_mouse.get<float>(STR("LocationX"));
+        y = m_get_mouse.get<float>(STR("LocationY"));
+        return m_get_mouse.get<bool>(STR("ReturnValue"));
+    }
+
+    void calib_add(void* widget, float lx, float ly, float sx, float sy)
+    {
+        if (widget != m_calib.widget) m_calib = Calib{widget};
+        auto widen_axis = [](bool& have, float& l0, float& s0, float& l1, float& s1, float l, float s) {
+            if (!have && l0 == 0 && l1 == 0) { l0 = l1 = l; s0 = s1 = s; return; }
+            if (l < l0) { l0 = l; s0 = s; }
+            if (l > l1) { l1 = l; s1 = s; }
+            have = (l1 - l0) > 100.0f;
+        };
+        widen_axis(m_calib.have_x, m_calib.lx0, m_calib.sx0, m_calib.lx1, m_calib.sx1, lx, sx);
+        widen_axis(m_calib.have_y, m_calib.ly0, m_calib.sy0, m_calib.ly1, m_calib.sy1, ly, sy);
+    }
+
+    // Grid units -> screen pixels for the open puzzle's grid widget.
+    bool grid_to_screen(void* gw, float gx, float gy, float& sx, float& sy)
+    {
+        const auto w = reinterpret_cast<uintptr_t>(gw);
+        const float ox = game::read<float>(w + 0x368), oy = game::read<float>(w + 0x36C), scale = game::read<float>(w + 0x370);
+        const float lx = ox + gx * scale, ly = oy + gy * scale;
+        float vw = 0, vh = 0;
+        if (m_calls_pc && m_viewport_size.ok())
+        {
+            m_viewport_size.clear();
+            m_viewport_size.call(m_calls_pc);
+            vw = static_cast<float>(m_viewport_size.get<int32_t>(STR("SizeX")));
+            vh = static_cast<float>(m_viewport_size.get<int32_t>(STR("SizeY")));
+        }
+        const float ww = game::read<float>(w + 0x360), wh = game::read<float>(w + 0x364);
+        const float k = (wh > 0 && vh > 0) ? vh / wh : 1.0f;
+        if (gw == m_calib.widget && m_calib.have_x)
+            sx = m_calib.sx0 + (lx - m_calib.lx0) * (m_calib.sx1 - m_calib.sx0) / (m_calib.lx1 - m_calib.lx0);
+        else
+            sx = vw / 2 + (lx - ww / 2) * k;
+        if (gw == m_calib.widget && m_calib.have_y)
+            sy = m_calib.sy0 + (ly - m_calib.ly0) * (m_calib.sy1 - m_calib.sy0) / (m_calib.ly1 - m_calib.ly0);
+        else
+            sy = vh / 2 + (ly - wh / 2) * k;
+        return vw > 0;
+    }
+
+    // Our cursor as a protocol payload: P gx gy pressed | M x y z | N.
+    std::string local_cursor_payload()
+    {
+        bind_pc_calls(UObjectGlobals::FindFirstOf(STR("PlayerController")));
+        char buf[96];
+        auto* gw = current_grid_widget();
+        if (current_cube() && gw && m_session->shared_board())
+        {
+            const auto w = reinterpret_cast<uintptr_t>(gw);
+            float sx, sy;
+            if (!game::g_override_widget && mouse_screen(sx, sy))
+                calib_add(gw, game::read<float>(w + 0x384), game::read<float>(w + 0x388), sx, sy);
+            const bool pressed = game::read<uint8_t>(w + game::widget_off::kMouseState) != 0;
+            snprintf(buf, sizeof(buf), "P %.3f %.3f %d", game::read<float>(w + game::widget_off::kCursorX),
+                     game::read<float>(w + game::widget_off::kCursorY), pressed ? 1 : 0);
+            return buf;
+        }
+        if (!current_cube() && m_calls_pc && m_hit_cursor.ok() && m_hit_location_offset != SIZE_MAX)
+        {
+            // The map's ground doesn't block Visibility (0); Camera (1) hits it (tested 2026-11-29).
+            bool hit = false;
+            for (uint8_t ch : {uint8_t{1}, uint8_t{0}, uint8_t{5}})
+            {
+                m_hit_cursor.clear();
+                m_hit_cursor.set<uint8_t>(STR("TraceChannel"), ch);
+                m_hit_cursor.set<bool>(STR("bTraceComplex"), true);
+                m_hit_cursor.call(m_calls_pc);
+                if ((hit = m_hit_cursor.get<bool>(STR("ReturnValue")))) break;
+            }
+            if (hit)
+            {
+                const uint8_t* hr = m_hit_cursor.param(STR("HitResult"));
+                float v[3];
+                std::memcpy(v, hr + m_hit_location_offset, sizeof(v));
+                snprintf(buf, sizeof(buf), "M %.1f %.1f %.1f", v[0], v[1], v[2]);
+                return buf;
+            }
+        }
+        return "N";
+    }
+
+    // A transparent full-screen widget of our own, for drawing other players' cursors on the map.
+    // It's a bare UUserWidget (no content): the class is abstract, so the flag is lifted for the
+    // Create call. Re-made when the player controller changes (new world).
+    void ensure_map_overlay()
+    {
+        auto* pc = UObjectGlobals::FindFirstOf(STR("PlayerController"));
+        if (!pc || pc == m_map_overlay_pc) return;
+        m_map_overlay = nullptr;
+        m_map_overlay_pc = pc;
+        auto* lib = resolve_object("/Script/UMG.Default__WidgetBlueprintLibrary");
+        auto* cls = UObjectGlobals::StaticFindObject<UClass*>(nullptr, nullptr, STR("/Script/UMG.UserWidget"));
+        if (!lib || !cls) return;
+        hud::ParamCall create;
+        if (!create.bind(lib, STR("Create"))) return;
+        create.set<UObject*>(STR("WorldContextObject"), pc);
+        create.set<UObject*>(STR("WidgetType"), cls);
+        create.set<UObject*>(STR("OwningPlayer"), pc);
+        uint32_t& flags = cls->GetClassFlags();
+        const uint32_t saved = flags;
+        flags &= ~0x1u; // CLASS_Abstract
+        create.call(lib);
+        flags = saved;
+        auto* w = create.get<UObject*>(STR("ReturnValue"));
+        if (!w) { Output::send<LogLevel::Warning>(STR("[GCoopN] map overlay: create failed\n")); return; }
+        for (FProperty* p : TFieldRange<FProperty>(w->GetClassPrivate(), EFieldIterationFlags::IncludeSuper))
+            if (p->GetName() == STR("bHasScriptImplementedPaint") && p->IsA<FBoolProperty>())
+                static_cast<FBoolProperty*>(p)->SetPropertyValueInContainer(w, true);
+        hud::ParamCall vis, add;
+        if (vis.bind(w, STR("SetVisibility"))) { vis.set<uint8_t>(STR("InVisibility"), 3); vis.call(w); } // HitTestInvisible
+        if (add.bind(w, STR("AddToViewport"))) { add.set<int32_t>(STR("ZOrder"), 50); add.call(w); }
+        m_map_overlay = w;
+        m_project_widget.bind(resolve_object("/Script/UMG.Default__WidgetLayoutLibrary"), STR("ProjectWorldLocationToWidgetPosition"));
+        Output::send<LogLevel::Verbose>(STR("[GCoopN] map overlay created\n"));
+    }
+    UObject* m_map_overlay{nullptr};
+    UObject* m_map_overlay_pc{nullptr};
+    hud::ParamCall m_project_widget;
+
+    void paint_map_overlay(UFunction* on_paint, void* parms)
+    {
+        if (!m_session || !m_session->active() || current_cube() || m_session->cursors().empty()) return;
+        if (!m_wpainter.ok() && !m_wpainter.bind(resolve_object("/Script/UMG.Default__WidgetBlueprintLibrary"))) return;
+        if (!m_project_widget.ok() || !m_map_overlay_pc) return;
+        uint8_t* ctx = nullptr;
+        size_t ctx_size = 0;
+        for (FProperty* p : TFieldRange<FProperty>(on_paint, EFieldIterationFlags::None))
+            if (p->GetName() == STR("Context"))
+            {
+                ctx = static_cast<uint8_t*>(parms) + p->GetOffset_ForInternal();
+                ctx_size = static_cast<size_t>(p->GetSize());
+            }
+        if (!ctx) return;
+        auto* lib = resolve_object("/Script/UMG.Default__WidgetLayoutLibrary");
+        const hud::Color shadow{0.05f, 0.05f, 0.08f, 0.85f};
+        for (const auto& [pid, c] : m_session->cursors())
+        {
+            if (c.kind != 'M') continue;
+            m_project_widget.clear();
+            m_project_widget.set<UObject*>(STR("PlayerController"), m_map_overlay_pc);
+            const float loc[3] = {c.x, c.y, c.z};
+            if (auto* p = m_project_widget.param(STR("WorldLocation"))) std::memcpy(p, loc, sizeof(loc));
+            m_project_widget.set<bool>(STR("bPlayerViewportRelative"), false);
+            m_project_widget.call(lib);
+            if (!m_project_widget.get<bool>(STR("ReturnValue"))) continue;
+            float pos[2];
+            std::memcpy(pos, m_project_widget.param(STR("ScreenPosition")), sizeof(pos));
+            auto name_it = m_session->players().find(pid);
+            const std::wstring name = name_it == m_session->players().end() ? L"player" : widen(name_it->second);
+            const float x = pos[0], y = pos[1], r = 13.0f;
+            const float d[5][2] = {{x, y - r}, {x + r, y}, {x, y + r}, {x - r, y}, {x, y - r}};
+            for (int i = 0; i < 4; ++i) m_wpainter.line(ctx, ctx_size, d[i][0], d[i][1], d[i + 1][0], d[i + 1][1], shadow, m_cursor_thick + 3.0f);
+            for (int i = 0; i < 4; ++i) m_wpainter.line(ctx, ctx_size, d[i][0], d[i][1], d[i + 1][0], d[i + 1][1], player_color(pid), m_cursor_thick);
+            const auto& label = game_text(name);
+            const float ty = y - (m_font_size + 6) * 0.75f;
+            m_wpainter.text_font(ctx, ctx_size, label, x + r + 7, ty + 2, label_font(), m_font_size + 6, shadow);
+            m_wpainter.text_font(ctx, ctx_size, label, x + r + 5, ty, label_font(), m_font_size + 6, player_color(pid));
+            ++m_dbg_drawn;
+        }
+    }
+
+    void cursor_tick(uint64_t now)
+    {
+        if (!m_session || !m_session->active()) return;
+        ensure_paint_hook();
+        ensure_map_overlay();
+        m_session->expire_cursors(now);
+        if (now - m_last_cursor_ms < 50) return;
+        const std::string payload = local_cursor_payload();
+        const bool pressed = payload.size() > 2 && payload[0] == 'P' && payload.back() == '1';
+        if (payload != m_last_cursor_payload || now - m_last_cursor_ms > 1000 || pressed)
+        {
+            m_session->send_cursor(payload);
+            m_last_cursor_payload = payload;
+            m_last_cursor_ms = now;
+        }
+    }
+
+    static hud::Color player_color(int pid, float alpha = 1.0f)
+    {
+        static const hud::Color colors[] = {
+            {0.17f, 0.70f, 0.64f, 1}, // teal (host)
+            {0.94f, 0.55f, 0.20f, 1}, // orange
+            {0.30f, 0.45f, 0.95f, 1}, // blue
+            {0.85f, 0.30f, 0.45f, 1}, // rose
+        };
+        hud::Color c = colors[((pid % 4) + 4) % 4];
+        c.a = alpha;
+        return c;
+    }
+
+    // Runs inside AHUD::ReceiveDrawHUD (canvas valid): other players' cursors, names and trails.
+    // Turns on OnPaint calls for the open puzzle's grid widget (once per widget).
+    void ensure_paint_hook()
+    {
+        auto* gw = current_grid_widget();
+        if (!gw || gw == m_paint_enabled_widget) return;
+        for (FProperty* p : TFieldRange<FProperty>(gw->GetClassPrivate(), EFieldIterationFlags::IncludeSuper))
+        {
+            if (p->GetName() == STR("bHasScriptImplementedPaint") && p->IsA<FBoolProperty>())
+            {
+                static_cast<FBoolProperty*>(p)->SetPropertyValueInContainer(gw, true);
+                m_paint_enabled_widget = gw;
+                break;
+            }
+        }
+    }
+
+    // Runs inside the grid widget's OnPaint: other players' cursors, names and trails in the
+    // widget's local pixels (offset + grid * scale).
+    void paint_puzzle_overlay(UObject* gw, UFunction* on_paint, void* parms)
+    {
+        ++m_dbg_draw_calls;
+        if (!m_session || !m_session->active() || !m_session->shared_board()) { m_dbg_last_skip = "not in shared puzzle"; return; }
+        if (m_session->cursors().empty()) { m_dbg_last_skip = "no remote cursors"; return; }
+        if (!m_wpainter.ok() && !m_wpainter.bind(resolve_object("/Script/UMG.Default__WidgetBlueprintLibrary")))
+        {
+            m_dbg_last_skip = "widget painter not bound";
+            return;
+        }
+        uint8_t* ctx = nullptr;
+        size_t ctx_size = 0;
+        for (FProperty* p : TFieldRange<FProperty>(on_paint, EFieldIterationFlags::None))
+            if (p->GetName() == STR("Context"))
+            {
+                ctx = static_cast<uint8_t*>(parms) + p->GetOffset_ForInternal();
+                ctx_size = static_cast<size_t>(p->GetSize());
+            }
+        if (!ctx) { m_dbg_last_skip = "no paint context"; return; }
+        const auto w = reinterpret_cast<uintptr_t>(gw);
+        const float ox = game::read<float>(w + 0x368), oy = game::read<float>(w + 0x36C), scale = game::read<float>(w + 0x370);
+        auto to_local = [&](float gx, float gy, float& lx, float& ly) {
+            lx = ox + gx * scale;
+            ly = oy + gy * scale;
+        };
+        const hud::Color shadow{0.05f, 0.05f, 0.08f, 0.85f};
+        m_dbg_last_skip = "loop";
+        for (const auto& [pid, c] : m_session->cursors())
+        {
+            if (c.kind != 'P' || c.epoch != m_session->epoch()) continue;
+            auto name_it = m_session->players().find(pid);
+            const std::wstring name = name_it == m_session->players().end() ? L"player" : widen(name_it->second);
+            // trail
+            float px = 0, py = 0;
+            bool have_prev = false;
+            for (const auto& [tx, ty] : c.trail)
+            {
+                float qx, qy;
+                to_local(tx, ty, qx, qy);
+                if (have_prev)
+                    m_wpainter.line(ctx, ctx_size, px, py, qx, qy, player_color(pid, c.pressed ? 0.9f : 0.5f), m_trail_thick);
+                px = qx;
+                py = qy;
+                have_prev = true;
+            }
+            // cursor: a diamond outline with a dark edge, then the name
+            float x, y;
+            to_local(c.x, c.y, x, y);
+            const float r = c.pressed ? 10.0f : 8.0f;
+            const float d[5][2] = {{x, y - r}, {x + r, y}, {x, y + r}, {x - r, y}, {x, y - r}};
+            for (int i = 0; i < 4; ++i)
+                m_wpainter.line(ctx, ctx_size, d[i][0], d[i][1], d[i + 1][0], d[i + 1][1], shadow, m_cursor_thick + 3.0f);
+            for (int i = 0; i < 4; ++i)
+                m_wpainter.line(ctx, ctx_size, d[i][0], d[i][1], d[i + 1][0], d[i + 1][1], player_color(pid), m_cursor_thick);
+            const auto& label = game_text(name);
+            const float ty = y - m_font_size * 0.75f;
+            if (!m_wpainter.text_font(ctx, ctx_size, label, x + r + 7, ty + 2, label_font(), m_font_size, shadow) ||
+                !m_wpainter.text_font(ctx, ctx_size, label, x + r + 5, ty, label_font(), m_font_size, player_color(pid)))
+            {
+                m_wpainter.text(ctx, ctx_size, name, x + r + 5, y - 8, shadow);
+                m_wpainter.text(ctx, ctx_size, name, x + r + 4, y - 9, player_color(pid));
+            }
+            ++m_dbg_drawn;
+            m_dbg_last_skip = "drew " + std::to_string(pid) + " at local " + std::to_string(static_cast<int>(x)) + "," +
+                              std::to_string(static_cast<int>(y));
+        }
+    }
+
+    // Diagnostics for the overlay (bridge: overlay-debug).
+    uint64_t m_dbg_draw_calls{0}, m_dbg_drawn{0};
+    std::string m_dbg_last_skip;
+
+    void draw_overlay(UObject* hudobj)
+    {
+        ++m_dbg_draw_calls;
+        if (!m_session || !m_session->active()) { m_dbg_last_skip = "no session"; return; }
+        if (m_session->cursors().empty()) { m_dbg_last_skip = "no remote cursors"; return; }
+        if (!hudobj) { m_dbg_last_skip = "no hud"; return; }
+        if (hudobj != m_painter_hud)
+        {
+            m_painter_hud = hudobj;
+            m_painter.bind(hudobj);
+        }
+        if (!m_painter.ok()) { m_dbg_last_skip = "painter not bound"; return; }
+        bind_pc_calls(UObjectGlobals::FindFirstOf(STR("PlayerController")));
+        m_dbg_last_skip = "loop";
+        const hud::Color shadow{0.05f, 0.05f, 0.08f, 0.85f};
+        auto* gw = current_grid_widget();
+        const bool in_shared_puzzle = current_cube() && gw && m_session->shared_board();
+        for (const auto& [pid, c] : m_session->cursors())
+        {
+            auto name_it = m_session->players().find(pid);
+            const std::wstring name = name_it == m_session->players().end() ? L"player" : widen(name_it->second);
+            float sx = 0, sy = 0;
+            if (c.kind == 'P' && in_shared_puzzle && c.epoch == m_session->epoch())
+            {
+                // trail while they hold the button
+                float px = 0, py = 0;
+                bool have_prev = false;
+                for (const auto& [tx, ty] : c.trail)
+                {
+                    float qx, qy;
+                    grid_to_screen(gw, tx, ty, qx, qy);
+                    if (have_prev) m_painter.line(hudobj, px, py, qx, qy, player_color(pid, c.pressed ? 0.9f : 0.5f), 5.0f);
+                    px = qx;
+                    py = qy;
+                    have_prev = true;
+                }
+                if (!grid_to_screen(gw, c.x, c.y, sx, sy)) continue;
+            }
+            else if (c.kind == 'M' && !current_cube() && m_project.ok() && m_calls_pc)
+            {
+                m_project.clear();
+                const float world[3] = {c.x, c.y, c.z};
+                if (auto* wl = m_project.param(STR("WorldLocation"))) std::memcpy(wl, world, sizeof(world));
+                m_project.call(m_calls_pc);
+                if (!m_project.get<bool>(STR("ReturnValue"))) continue;
+                const uint8_t* sl = m_project.param(STR("ScreenLocation"));
+                std::memcpy(&sx, sl, 4);
+                std::memcpy(&sy, sl + 4, 4);
+            }
+            else
+            {
+                continue;
+            }
+            ++m_dbg_drawn;
+            m_dbg_last_skip = "drew at " + std::to_string(static_cast<int>(sx)) + "," + std::to_string(static_cast<int>(sy));
+            const float size = c.pressed ? 18.0f : 14.0f;
+            m_painter.rect(hudobj, sx - size / 2 - 2, sy - size / 2 - 2, size + 4, size + 4, shadow);
+            m_painter.rect(hudobj, sx - size / 2, sy - size / 2, size, size, player_color(pid));
+            m_painter.text(hudobj, name, sx + size / 2 + 5, sy + 2, shadow, 1.25f);
+            m_painter.text(hudobj, name, sx + size / 2 + 4, sy + 1, player_color(pid), 1.25f);
+        }
+    }
+
+    // ---------------- pause-menu buttons ----------------
+
+    // Adds Host / Invite / Leave buttons to the escape menu's button column (once per menu).
+    // Layout found 2026-11-29: ResumeButton -> ScaleBox -> SizeBox -> VerticalBox_99 (the column).
+    void inject_menu_buttons(UObject* escape)
+    {
+        if (!escape) return;
+        if (escape == m_menu_owner && !m_menu_buttons.empty())
+        {
+            update_menu_buttons();
+            return;
+        }
+        auto* resume = ptr_prop(escape, STR("ResumeButton"));
+        auto* pc = UObjectGlobals::FindFirstOf(STR("PlayerController"));
+        auto* lib = resolve_object("/Script/UMG.Default__WidgetBlueprintLibrary");
+        if (!resume || !pc || !lib) return;
+        UObject* column = resume;
+        for (int i = 0; i < 6 && column; ++i)
+        {
+            column = call_obj(column, STR("GetParent"));
+            if (column && column->GetClassPrivate()->GetName() == STR("VerticalBox")) break;
+        }
+        if (!column || column->GetClassPrivate()->GetName() != STR("VerticalBox"))
+        {
+            Output::send<LogLevel::Warning>(STR("[GCoopN] menu: button column not found; co-op buttons not added\n"));
+            return;
+        }
+        m_menu_buttons.clear();
+        m_menu_owner = escape;
+        const std::pair<MenuAction, const wchar_t*> specs[] = {
+            {MenuAction::Host, L"Host co-op"}, {MenuAction::Invite, L"Invite friends"}, {MenuAction::Leave, L"Leave co-op"}};
+        for (const auto& [action, label] : specs)
+        {
+            auto* button = call_obj(lib, STR("Create"),
+                                    {{STR("WorldContextObject"), escape}, {STR("WidgetType"), resume->GetClassPrivate()}, {STR("OwningPlayer"), pc}});
+            if (!button) continue;
+            set_text_block(ptr_prop(button, STR("ButtonText")), label, button);
+            auto* slot = call_obj(column, STR("AddChildToVerticalBox"), {{STR("Content"), button}});
+            // The game's buttons sit in centring boxes; centre ours in the column instead.
+            if (slot)
+                if (auto* fn = slot->GetFunctionByNameInChain(STR("SetHorizontalAlignment"))) invoke(slot, fn, {"2"}); // HAlign_Center
+            m_menu_buttons.push_back({button, action});
+        }
+        Output::send<LogLevel::Verbose>(STR("[GCoopN] menu: added {} co-op buttons\n"), m_menu_buttons.size());
+        update_menu_buttons();
+    }
+
+    // Shows the buttons that make sense right now: Host when not in co-op; Invite for the host;
+    // Leave whenever in a session. Also relabels Leave for the host.
+    void update_menu_buttons()
+    {
+        const bool active = m_session && m_session->active();
+        const bool host = active && m_session->is_host();
+        const bool steam = m_steam_ok && m_lobby;
+        for (const auto& b : m_menu_buttons)
+        {
+            bool show = false;
+            switch (b.action)
+            {
+            case MenuAction::Host: show = steam && !active; break;
+            case MenuAction::Invite: show = steam && host && m_lobby->id() != 0; break;
+            case MenuAction::Leave:
+                show = active;
+                set_text_block(ptr_prop(b.widget, STR("ButtonText")), host ? L"End co-op" : L"Leave co-op", b.widget);
+                break;
+            }
+            if (auto* fn = b.widget->GetFunctionByNameInChain(STR("SetVisibility")))
+                invoke(b.widget, fn, {show ? "0" : "1"}); // ESlateVisibility: 0 Visible, 1 Collapsed
+        }
+    }
+
+    void on_menu_button(MenuAction action)
+    {
+        if (!m_steam_ok || !m_lobby) return;
+        switch (action)
+        {
+        case MenuAction::Host:
+            m_session->leave();
+            m_invite_after_host = true;
+            m_lobby->create(4);
+            net_note("menu: creating Steam lobby...");
+            break;
+        case MenuAction::Invite:
+            m_lobby->open_invite_dialog();
+            net_note("menu: opened Steam invite dialog");
+            break;
+        case MenuAction::Leave:
+            m_session->leave();
+            m_lobby->leave();
+            net_note("menu: left co-op");
+            break;
+        }
+        update_menu_buttons();
+    }
+
+    void net_tick(uint64_t now_ms)
+    {
+        if (m_steam_ok)
+        {
+            steam::run_callbacks();
+            if (m_connect_lobby_at_start && now_ms - m_started_ms > 5000)
+            {
+                const uint64_t lobby = m_connect_lobby_at_start;
+                m_connect_lobby_at_start = 0;
+                net_note("joining lobby from launch invite: " + std::to_string(lobby));
+                m_lobby->join(lobby);
+            }
+        }
+        if (m_session && m_session->active()) m_session->tick(m_recorder.drain());
+        cursor_tick(now_ms);
+
+        // Keep the pause-menu buttons in step with the session (it can end on its own, e.g. the
+        // host leaves): refresh whenever active/host state changes.
+        const int state = !m_session || !m_session->active() ? 0 : m_session->is_host() ? 2 : 1;
+        if (state != m_menu_state)
+        {
+            m_menu_state = state;
+            if (!m_menu_buttons.empty()) update_menu_buttons();
+        }
+    }
+
+    void net_note(const std::string& msg)
+    {
+        m_net_note = msg;
+        Output::send<LogLevel::Verbose>(STR("[GCoopN] net: {}\n"), widen(msg));
+    }
+
+    void setup_lobby()
+    {
+        m_lobby = std::make_unique<steam::Lobby>();
+        m_lobby->on_ready([this](uint64_t lobby, bool is_owner) {
+            m_recorder.drain(); // start clean
+            if (is_owner)
+            {
+                m_session->host(steam::lobby_transport(*m_lobby, true));
+                net_note("hosting in Steam lobby " + std::to_string(lobby));
+                if (m_invite_after_host)
+                {
+                    m_invite_after_host = false;
+                    m_lobby->open_invite_dialog();
+                    net_note("opened Steam invite dialog after hosting");
+                }
+            }
+            else
+            {
+                m_session->join(steam::lobby_transport(*m_lobby, false));
+                net_note("joined Steam lobby " + std::to_string(lobby) + " hosted by " + steam::name_of(m_lobby->owner()));
+            }
+            update_menu_buttons();
+        });
+        m_lobby->on_fail([this](const std::string& why) {
+            m_invite_after_host = false;
+            net_note(why);
+            update_menu_buttons();
+        });
+        m_lobby->on_invite_accepted([this](uint64_t lobby, uint64_t friend_id) {
+            net_note("accepted invite from " + steam::name_of(friend_id) + " to lobby " + std::to_string(lobby));
+            m_session->leave();
+            m_lobby->join(lobby);
+        });
+    }
+
+    // Steam launches the game with "+connect_lobby <id>" when an invite is accepted while the
+    // game isn't running.
+    static uint64_t connect_lobby_from_command_line()
+    {
+        const std::string cmd = GetCommandLineA();
+        const auto pos = cmd.find("+connect_lobby");
+        if (pos == std::string::npos) return 0;
+        try
+        {
+            return std::stoull(cmd.substr(pos + 14));
+        }
+        catch (...)
+        {
+            return 0;
+        }
+    }
+
+    std::string net_status_json() const
+    {
+        std::string s = "{\"ok\":true,\"steam\":{\"available\":" + std::string(m_steam_ok ? "true" : "false");
+        if (m_steam_ok)
+        {
+            s += ",\"me\":" + gcoop::json_str(steam::my_name()) + ",\"id\":\"" + std::to_string(steam::my_id()) + "\"";
+            if (m_lobby)
+            {
+                s += ",\"lobby\":\"" + std::to_string(m_lobby->id()) + "\",\"lobby_state\":" + gcoop::json_str(m_lobby->state());
+                std::vector<std::string> names;
+                for (uint64_t m : m_lobby->members()) names.push_back(steam::name_of(m));
+                s += ",\"members\":" + json_lines(names);
+            }
+        }
+        else
+        {
+            s += ",\"error\":" + gcoop::json_str(m_steam_error);
+        }
+        s += "},\"note\":" + gcoop::json_str(m_net_note) + ",\"session\":" + m_session->status_json() + "}";
+        return s;
+    }
+
+    // Runs on every game-thread pump while an "enter" is in progress.
+    void pump_enter()
+    {
+        auto* cam = UObjectGlobals::FindFirstOf(STR("GeriMapCamera"));
+        auto* pc = UObjectGlobals::FindFirstOf(STR("GeriPlayerController"));
+        const uint64_t elapsed = GetTickCount64() - m_enter_started;
+        if (!cam || !pc || elapsed > 1500)
+        {
+            m_enter_cube = nullptr;
+            return;
+        }
+        for (const CharType* name : {STR("FocusedObject"), STR("DownClickObject")})
+        {
+            if (m_enter_phase == 0 && name == std::wstring_view(STR("DownClickObject"))) continue;
+            if (auto** p = cam->GetValuePtrByPropertyNameInChain<UObject*>(name)) *p = m_enter_cube;
+        }
+        if (m_enter_phase == 0 && elapsed > 100)
+        {
+            m_enter_phase = 1;
+            if (auto* fn = pc->GetFunctionByNameInChain(STR("SimulateLeftMouseDown"))) invoke(pc, fn, {});
+        }
+        else if (m_enter_phase == 1 && elapsed > 300)
+        {
+            m_enter_phase = 2;
+            if (auto* fn = pc->GetFunctionByNameInChain(STR("SimulateLeftMouseUp"))) invoke(pc, fn, {});
+        }
+    }
+
+    // Current palette colour and input mode from the puzzle UI (defaults for press/tap/drag).
+    std::pair<int32_t, uint8_t> ui_color_mode(const std::vector<std::string>& a, size_t mode_idx)
+    {
+        int32_t color = 0;
+        uint8_t mode = 0;
+        if (auto* ui = puzzle_ui())
+        {
+            const auto u = reinterpret_cast<uintptr_t>(ui);
+            color = game::read<int32_t>(u + game::ui_off::kSelectedColor);
+            mode = game::read<uint8_t>(u + game::ui_off::kSelectedInputMode);
+        }
+        if (a.size() > mode_idx) mode = static_cast<uint8_t>(to_int(a[mode_idx]));
+        if (a.size() > mode_idx + 1) color = to_int(a[mode_idx + 1]);
+        return {color, mode};
+    }
+
+    void record_event(const std::string& name)
+    {
+        {
+            std::lock_guard lock(m_journal_mutex);
+            m_journal.push_back(std::to_string(++m_journal_seq) + " " + name);
+            if (m_journal.size() > 200) m_journal.pop_front();
+        }
+        Output::send<LogLevel::Verbose>(STR("[GCoopN] event {}\n"), widen(name));
+
+        // Whole-board actions the local player took. Gestures, undo and redo are captured by
+        // native hooks; restart and clear-notes by their events.
+        if (!game::capturing_local()) return;
+        actions::Action a;
+        if (name == "BPI_OnRestart") a.kind = actions::Action::Kind::Restart;
+        else if (name == "BPI_ClearNotesSFX") a.kind = actions::Action::Kind::ClearNotes;
+        else return;
+        a.depth_after = game::history_depth(current_grid());
+        m_recorder.push(std::move(a));
+    }
+
+    // Board fingerprint for divergence checks: FNV-1a over edge states and cell colours.
+    static uint64_t board_hash()
+    {
+        auto* grid = current_grid();
+        if (!grid) return 0;
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&](const void* p, size_t n) {
+            const auto* b = static_cast<const uint8_t*>(p);
+            for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+        };
+        auto eh = game::read_tarray<uint8_t>(grid, game::grid_off::kEdgesH);
+        auto ev = game::read_tarray<uint8_t>(grid, game::grid_off::kEdgesV);
+        auto cells = game::read_tarray<int32_t>(grid, game::grid_off::kCellColors);
+        mix(eh.data(), eh.size());
+        mix(ev.data(), ev.size());
+        mix(cells.data(), cells.size() * sizeof(int32_t));
+        return h;
+    }
+
+    session::GameApi make_game_api()
+    {
+        session::GameApi api;
+        api.in_puzzle = [] { return current_grid() != nullptr && current_grid_widget() != nullptr; };
+        api.depth = [] { return game::history_depth(current_grid()); };
+        api.apply = [this](const actions::Action& a) { return apply_action(a).find("\"ok\":true") != std::string::npos; };
+        api.step_history = [](int n) {
+            auto* ui = puzzle_ui();
+            if (!ui) return;
+            auto* fn = ui->GetFunctionByNameInChain(n > 0 ? STR("BP_Undo") : STR("BP_Redo"));
+            if (!fn) return;
+            game::g_applying_remote = true;
+            for (int i = 0; i < std::abs(n); ++i) invoke(ui, fn, {});
+            game::g_applying_remote = false;
+        };
+        api.board_hash = [] { return board_hash(); };
+        api.current_puzzle = [] { return g_open_cube ? puzzle_path(g_open_cube) : std::string(); };
+        api.snapshot = [] {
+            auto* grid = current_grid();
+            return grid ? base64_encode(game::board_snapshot(grid)) : std::string();
+        };
+        api.load_snapshot = [](const std::string& b64) {
+            // The grid refresh fires BPI_OnRestart; that must not be captured as a local action.
+            game::g_applying_remote = true;
+            const bool ok = game::load_board_snapshot(current_grid(), base64_decode(b64));
+            game::g_applying_remote = false;
+            return ok;
+        };
+        api.open_puzzle = [this](const std::string& path) {
+            auto* cube = find_cube_by_path(path);
+            if (!cube) return false;
+            // Direct call (works whatever the camera or mouse is doing, and for puzzles this save
+            // hasn't unlocked); fall back to the simulated click if natives are off.
+            if (game::enter_cube(cube, true)) return true;
+            m_enter_cube = cube;
+            m_enter_started = GetTickCount64();
+            m_enter_phase = 0;
+            return true;
+        };
+        api.close_puzzle = [] {
+            auto* ui = puzzle_ui();
+            if (!ui || !current_cube()) return;
+            if (auto* fn = ui->GetFunctionByNameInChain(STR("BP_Close"))) invoke(ui, fn, {});
+        };
+        api.set_undo_floor = [](bool on) {
+            auto* grid = current_grid();
+            game::g_undo_floor_grid = on ? grid : nullptr;
+            game::g_undo_floor_depth = on ? game::history_depth(grid) : 0;
+        };
+        api.now_ms = [] { return GetTickCount64(); };
+        api.log = [](const std::string& m) { Output::send<LogLevel::Verbose>(STR("[GCoopN] session: {}\n"), widen(m)); };
+        return api;
+    }
+
+    // Applies an action received from another player, through the game's own code.
+    std::string apply_action(const actions::Action& a)
+    {
+        using K = actions::Action::Kind;
+        if (a.kind == K::Gesture)
+        {
+            auto* gw = current_grid_widget();
+            if (!gw) return gcoop::json_error("not in a puzzle");
+            if (!game::replay_gesture(gw, a.points, a.color, a.mode, a.left)) return gcoop::json_error("replay unavailable");
+            return "{\"ok\":true}";
+        }
+        const CharType* fn_name = a.kind == K::Undo      ? STR("BP_Undo")
+                                  : a.kind == K::Redo    ? STR("BP_Redo")
+                                  : a.kind == K::Restart ? STR("BP_Restart")
+                                                         : STR("BP_ClearNotes");
+        auto* ui = puzzle_ui();
+        if (!ui) return gcoop::json_error("no puzzle UI");
+        auto* fn = ui->GetFunctionByNameInChain(fn_name);
+        if (!fn) return gcoop::json_error("missing UI function");
+        game::g_applying_remote = true;
+        invoke(ui, fn, {});
+        game::g_applying_remote = false;
+        return "{\"ok\":true}";
+    }
+
+    // Everything below runs on the game thread (the bridge posts handlers to m_queue).
+    void register_commands()
+    {
+        using Args = std::vector<std::string>;
+
+        m_bridge.add("ping", "-> mod version and whether native functions verified", [](const Args&) {
+            return std::string("{\"ok\":true,\"version\":\"0.8-cursors\",\"native\":") + (game::g_ok ? "true" : "false") + "}";
+        });
+
+        m_bridge.add("state", "-> full board state of the open puzzle (edges, cells, regions, cursor...)", [](const Args&) {
+            auto* cube = current_cube();
+            auto* grid = current_grid();
+            if (!cube || !grid) return std::string("{\"ok\":true,\"in_puzzle\":false}");
+            const auto g = reinterpret_cast<uintptr_t>(grid);
+            auto edges_h = game::read_tarray<uint8_t>(grid, game::grid_off::kEdgesH);
+            auto edges_v = game::read_tarray<uint8_t>(grid, game::grid_off::kEdgesV);
+            auto cells = game::read_tarray<int32_t>(grid, game::grid_off::kCellColors);
+            auto regions = game::read_tarray<int32_t>(grid, game::grid_off::kCellRegions);
+            auto mask = game::read_tarray<uint8_t>(grid, game::grid_off::kCellMask);
+            std::string out = "{\"ok\":true,\"in_puzzle\":true";
+            out += ",\"puzzle\":" + gcoop::json_str(read_fstring(cube, kCubePuzzleDirectory) + "/" + read_fstring(cube, kCubePuzzleFile));
+            out += ",\"grid\":" + gcoop::json_str(hex(g));
+            out += ",\"cell_stride\":" + std::to_string(stride_of(grid, game::grid_off::kCellColors));
+            out += ",\"h_stride\":" + std::to_string(stride_of(grid, game::grid_off::kEdgesH));
+            out += ",\"v_stride\":" + std::to_string(stride_of(grid, game::grid_off::kEdgesV));
+            out += ",\"move_counter\":" + std::to_string(game::read<int32_t>(g + game::grid_off::kMoveCounter));
+            out += ",\"undo_count\":" + std::to_string(game::read<int32_t>(g + game::grid_off::kUndoStack + 8));
+            if (auto* w = current_grid_widget())
+            {
+                const auto wa = reinterpret_cast<uintptr_t>(w);
+                char buf[96];
+                snprintf(buf, sizeof(buf), "[%.3f,%.3f]", game::read<float>(wa + game::widget_off::kCursorX),
+                         game::read<float>(wa + game::widget_off::kCursorY));
+                out += ",\"cursor\":" + std::string(buf);
+                out += ",\"mouse_state\":" + std::to_string(game::read<uint8_t>(wa + game::widget_off::kMouseState));
+            }
+            out += ",\"edges_h\":" + gcoop::json_array(std::vector<int>(edges_h.begin(), edges_h.end()));
+            out += ",\"edges_v\":" + gcoop::json_array(std::vector<int>(edges_v.begin(), edges_v.end()));
+            out += ",\"cells\":" + gcoop::json_array(cells);
+            out += ",\"regions\":" + gcoop::json_array(regions);
+            out += ",\"mask\":" + gcoop::json_array(std::vector<int>(mask.begin(), mask.end()));
+            return out + "}";
+        });
+
+        m_bridge.add("edge", "<type 0=h|1=v> <x> <y> -> edge state via the game's GetEdgeState", [](const Args& a) {
+            if (a.size() != 3) return gcoop::json_error("usage: edge <type> <x> <y>");
+            if (!game::g_ok) return gcoop::json_error("native functions disabled");
+            auto* grid = current_grid();
+            if (!grid) return gcoop::json_error("not in a puzzle");
+            const int s = game::get_edge_state(grid, to_int(a[1]), to_int(a[2]), static_cast<uint8_t>(to_int(a[0])));
+            return "{\"ok\":true,\"state\":" + std::to_string(s) + "}";
+        });
+
+        m_bridge.add("place", "<type> <x> <y> -> place a border through the game's PlaceBorder", [](const Args& a) {
+            if (a.size() != 3) return gcoop::json_error("usage: place <type> <x> <y>");
+            if (!game::g_ok) return gcoop::json_error("native functions disabled");
+            auto* grid = current_grid();
+            if (!grid) return gcoop::json_error("not in a puzzle");
+            const auto type = static_cast<uint8_t>(to_int(a[0]));
+            const int x = to_int(a[1]), y = to_int(a[2]);
+            const int before = game::get_edge_state(grid, x, y, type);
+            game::place_border(grid, x, y, type);
+            const int after = game::get_edge_state(grid, x, y, type);
+            return "{\"ok\":true,\"before\":" + std::to_string(before) + ",\"after\":" + std::to_string(after) + "}";
+        });
+
+        m_bridge.add("ui", "-> puzzle UI selection: colour, input mode (0 Hybrid,1 Merge,2 Borders,3 Drawing)", [this](const Args&) {
+            auto* ui = puzzle_ui();
+            if (!ui) return gcoop::json_error("no puzzle UI");
+            auto [color, mode] = ui_color_mode({}, 99);
+            return "{\"ok\":true,\"color\":" + std::to_string(color) + ",\"mode\":" + std::to_string(mode) + "}";
+        });
+
+        m_bridge.add("cursor", "<x> <y> -> set the grid-space cursor (cells are 1 unit; cell c spans c..c+1)", [](const Args& a) {
+            if (a.size() != 2) return gcoop::json_error("usage: cursor <x> <y>");
+            auto* gw = current_grid_widget();
+            if (!gw) return gcoop::json_error("not in a puzzle");
+            game::set_cursor(gw, std::stof(a[0]), std::stof(a[1]));
+            return std::string("{\"ok\":true}");
+        });
+
+        m_bridge.add("tap", "<x> <y> [mode] [color] [button 1=left|0=right] -> replay a press+release at a grid point", [this](const Args& a) {
+            if (a.size() < 2) return gcoop::json_error("usage: tap <x> <y> [mode] [color] [button]");
+            auto* gw = current_grid_widget();
+            if (!gw) return gcoop::json_error("not in a puzzle");
+            auto [color, mode] = ui_color_mode(a, 2);
+            const uint8_t left = a.size() > 4 ? static_cast<uint8_t>(to_int(a[4]) != 0) : 1;
+            const float x = std::stof(a[0]), y = std::stof(a[1]);
+            if (!game::replay_gesture(gw, {{x, y}}, color, mode, left)) return gcoop::json_error("replay unavailable (natives or hook missing)");
+            return "{\"ok\":true,\"mode\":" + std::to_string(mode) + ",\"color\":" + std::to_string(color) + "}";
+        });
+
+        m_bridge.add("net",
+                     "host | invite | join <lobby> | leave | status  (Steam);  host-dev [port] | join-dev [port]  (local TCP for tests)",
+                     [this](const Args& a) {
+                         if (a.empty() || a[0] == "status") return net_status_json();
+                         if (a[0] == "leave")
+                         {
+                             m_session->leave();
+                             if (m_lobby) m_lobby->leave();
+                             return net_status_json();
+                         }
+                         if (a[0] == "host" || a[0] == "invite" || a[0] == "join")
+                         {
+                             if (!m_steam_ok || !m_lobby) return gcoop::json_error("Steam unavailable: " + m_steam_error);
+                             if (a[0] == "host")
+                             {
+                                 m_session->leave();
+                                 m_lobby->create(4);
+                                 net_note("creating Steam lobby...");
+                             }
+                             else if (a[0] == "invite")
+                             {
+                                 if (!m_lobby->id()) return gcoop::json_error("not in a lobby; use net host first");
+                                 m_lobby->open_invite_dialog();
+                                 net_note("opened Steam invite dialog");
+                             }
+                             else
+                             {
+                                 if (a.size() < 2) return gcoop::json_error("usage: net join <lobby id>");
+                                 m_session->leave();
+                                 m_lobby->join(std::stoull(a[1]));
+                                 net_note("joining lobby " + a[1] + "...");
+                             }
+                             return net_status_json();
+                         }
+                         const uint16_t port = static_cast<uint16_t>(a.size() > 1 ? to_int(a[1]) : 27700);
+                         std::string err;
+                         if (a[0] == "host-dev")
+                         {
+                             auto t = net::tcp_host(port, err);
+                             if (!t) return gcoop::json_error(err);
+                             m_recorder.drain(); // start clean
+                             m_session->host(std::move(t));
+                             return net_status_json();
+                         }
+                         if (a[0] == "join-dev")
+                         {
+                             auto t = net::tcp_join("127.0.0.1", port, err);
+                             if (!t) return gcoop::json_error(err);
+                             m_recorder.drain();
+                             m_session->join(std::move(t));
+                             return net_status_json();
+                         }
+                         return gcoop::json_error("usage: net host | invite | join <lobby> | leave | status | host-dev [port] | join-dev [port]");
+                     });
+
+        m_bridge.add("record", "<puzzle path substring> -> the puzzle's save record (solved, opened, cells, components, edges)", [](const Args& a) {
+            if (a.size() != 1) return gcoop::json_error("usage: record <puzzle path substring>");
+            auto* pm = UObjectGlobals::FindFirstOf(STR("PuzzleManager"));
+            if (!pm) return gcoop::json_error("no PuzzleManager");
+            const auto save = game::read<uintptr_t>(reinterpret_cast<uintptr_t>(pm) + game::save_off::kActiveSaveData);
+            if (!save) return gcoop::json_error("no active save");
+            std::string out;
+            int matches = 0;
+            game::for_each_save_entry(reinterpret_cast<void*>(save + game::save_off::kPuzzleData), [&](uintptr_t elem, uintptr_t v) {
+                const std::string key = read_fstring(reinterpret_cast<void*>(elem), 0);
+                if (key.find(a[0]) == std::string::npos) return false;
+                ++matches;
+                auto cells = game::read_tarray<int32_t>(reinterpret_cast<void*>(v), game::save_off::kCellColors);
+                auto comps = game::read_tarray<int32_t>(reinterpret_cast<void*>(v), game::save_off::kComponentIds);
+                auto edges = game::read_tarray<uint8_t>(reinterpret_cast<void*>(v), game::save_off::kEdgeStates);
+                out = "{\"ok\":true,\"key\":" + gcoop::json_str(key) + ",\"address\":" + gcoop::json_str(hex(v)) +
+                      ",\"solved\":" + std::to_string(game::read<uint8_t>(v + game::save_off::kSolved)) +
+                      ",\"opened\":" + std::to_string(game::read<uint8_t>(v + game::save_off::kOpened)) +
+                      ",\"cells\":" + gcoop::json_array(cells) + ",\"components\":" + gcoop::json_array(comps) +
+                      ",\"edges\":" + gcoop::json_array(std::vector<int>(edges.begin(), edges.end())) + "}";
+                return true;
+            });
+            return matches ? out : gcoop::json_error("no save record matches " + a[0]);
+        });
+
+        m_bridge.add("record-poke", "<puzzle> <edges|cells|components> <index> <value> -> change one value in a save record (tests)", [](const Args& a) {
+            if (a.size() != 4) return gcoop::json_error("usage: record-poke <puzzle> <edges|cells|components> <index> <value>");
+            auto* pm = UObjectGlobals::FindFirstOf(STR("PuzzleManager"));
+            if (!pm) return gcoop::json_error("no PuzzleManager");
+            const auto save = game::read<uintptr_t>(reinterpret_cast<uintptr_t>(pm) + game::save_off::kActiveSaveData);
+            bool done = false;
+            std::string err = "no save record matches " + a[0];
+            game::for_each_save_entry(reinterpret_cast<void*>(save + game::save_off::kPuzzleData), [&](uintptr_t elem, uintptr_t v) {
+                if (read_fstring(reinterpret_cast<void*>(elem), 0).find(a[0]) == std::string::npos) return false;
+                const size_t off = a[1] == "edges" ? game::save_off::kEdgeStates
+                                   : a[1] == "cells" ? game::save_off::kCellColors
+                                                     : game::save_off::kComponentIds;
+                const auto data = game::read<uintptr_t>(v + off);
+                const auto num = game::read<int32_t>(v + off + 8);
+                const int idx = to_int(a[2]);
+                if (!data || idx < 0 || idx >= num)
+                {
+                    err = "index out of range (num " + std::to_string(num) + ")";
+                    return true;
+                }
+                if (a[1] == "edges") *reinterpret_cast<uint8_t*>(data + idx) = static_cast<uint8_t>(to_int(a[3]));
+                else *reinterpret_cast<int32_t*>(data + idx * 4) = to_int(a[3]);
+                done = true;
+                return true;
+            });
+            return done ? std::string("{\"ok\":true}") : gcoop::json_error(err);
+        });
+
+        m_bridge.add("grid-snap", "save <name> | load <name> [norefresh|dd44a0] -> copy board arrays out of / into the live grid (tests)",
+                     [this](const Args& a) {
+                         if (a.size() < 2) return gcoop::json_error("usage: grid-snap save|load <name> [norefresh|dd44a0]");
+                         auto* grid = current_grid();
+                         if (!grid) return gcoop::json_error("not in a puzzle");
+                         const size_t offs[] = {game::grid_off::kEdgesH, game::grid_off::kEdgesV, game::grid_off::kCellColors,
+                                                game::grid_off::kCellRegions};
+                         const size_t elem[] = {1, 1, 4, 4};
+                         const auto g = reinterpret_cast<uintptr_t>(grid);
+                         if (a[0] == "save")
+                         {
+                             std::vector<std::vector<uint8_t>> snap;
+                             for (int i = 0; i < 4; ++i)
+                             {
+                                 const auto data = game::read<uintptr_t>(g + offs[i]);
+                                 const auto num = game::read<int32_t>(g + offs[i] + 8);
+                                 std::vector<uint8_t> bytes(static_cast<size_t>(num) * elem[i]);
+                                 std::memcpy(bytes.data(), reinterpret_cast<void*>(data), bytes.size());
+                                 snap.push_back(std::move(bytes));
+                             }
+                             m_snaps[a[1]] = std::move(snap);
+                             return std::string("{\"ok\":true}");
+                         }
+                         auto it = m_snaps.find(a[1]);
+                         if (it == m_snaps.end()) return gcoop::json_error("no snapshot " + a[1]);
+                         for (int i = 0; i < 4; ++i)
+                         {
+                             const auto data = game::read<uintptr_t>(g + offs[i]);
+                             const auto num = game::read<int32_t>(g + offs[i] + 8);
+                             if (static_cast<size_t>(num) * elem[i] != it->second[i].size()) return gcoop::json_error("size mismatch");
+                             std::memcpy(reinterpret_cast<void*>(data), it->second[i].data(), it->second[i].size());
+                         }
+                         const std::string mode = a.size() > 2 ? a[2] : "";
+                         if (mode == "dd44a0") reinterpret_cast<void(__fastcall*)(void*)>(game::g_base + 0xDD44A0)(grid);
+                         if (mode != "norefresh") reinterpret_cast<void(__fastcall*)(void*)>(game::g_base + 0xDAC4B0)(grid);
+                         return std::string("{\"ok\":true}");
+                     });
+
+        m_bridge.add("menu", "inject | show | hide | click <host|invite|leave> | list -> pause-menu co-op buttons (tests)", [this](const Args& a) {
+            if (a.empty()) return gcoop::json_error("usage: menu inject|show|hide|click <host|invite|leave>|list");
+            auto* escape = UObjectGlobals::FindFirstOf(STR("WBP_EscapeMenu_C"));
+            if (!escape) return gcoop::json_error("no escape menu yet");
+            if (a[0] == "inject") inject_menu_buttons(escape);
+            else if (a[0] == "show")
+            {
+                if (auto* fn = escape->GetFunctionByNameInChain(STR("AddToViewport"))) invoke(escape, fn, {"50"});
+            }
+            else if (a[0] == "hide")
+            {
+                if (auto* fn = escape->GetFunctionByNameInChain(STR("RemoveFromParent"))) invoke(escape, fn, {});
+            }
+            else if (a[0] == "click" && a.size() > 1)
+            {
+                const MenuAction want = a[1] == "host" ? MenuAction::Host : a[1] == "invite" ? MenuAction::Invite : MenuAction::Leave;
+                for (const auto& b : m_menu_buttons)
+                    if (b.action == want)
+                        if (auto* fn = b.widget->GetFunctionByNameInChain(
+                                STR("BndEvt__WBP_MenuButton_Button_109_K2Node_ComponentBoundEvent_2_OnButtonClickedEvent__DelegateSignature")))
+                            invoke(b.widget, fn, {}); // goes through ProcessEvent, like a real click
+            }
+            std::vector<std::string> lines;
+            for (const auto& b : m_menu_buttons)
+            {
+                auto* fn = b.widget->GetFunctionByNameInChain(STR("GetVisibility"));
+                std::string vis = fn ? invoke(b.widget, fn, {}) : "?";
+                const auto p = vis.find("\"ReturnValue\":");
+                lines.push_back(std::string(b.action == MenuAction::Host ? "host" : b.action == MenuAction::Invite ? "invite" : "leave") +
+                                " visibility=" + (p != std::string::npos ? vis.substr(p + 14, 1) : "?"));
+            }
+            return "{\"ok\":true,\"buttons\":" + json_lines(lines) + "}";
+        });
+
+        m_bridge.add("overlay-debug", "-> cursor overlay diagnostics", [this](const Args&) {
+            std::string cur;
+            if (m_session)
+                for (const auto& [pid, c] : m_session->cursors())
+                    cur += std::to_string(pid) + ":" + c.kind + " e" + std::to_string(c.epoch) + " (" + std::to_string(c.x) + "," +
+                           std::to_string(c.y) + ") p" + std::to_string(c.pressed) + " trail" + std::to_string(c.trail.size()) + "; ";
+            return "{\"ok\":true,\"draw_calls\":" + std::to_string(m_dbg_draw_calls) + ",\"drawn\":" + std::to_string(m_dbg_drawn) +
+                   ",\"last\":" + gcoop::json_str(m_dbg_last_skip) + ",\"painter\":" + (m_painter.ok() ? "true" : "false") +
+                   ",\"shared\":" + ((m_session && m_session->shared_board()) ? "true" : "false") +
+                   ",\"epoch\":" + std::to_string(m_session ? m_session->epoch() : -1) + ",\"cursors\":" + gcoop::json_str(cur) + "}";
+        });
+
+        m_bridge.add("overlay-style", "[aa=0|1] [trail=px] [cursor=px] [size=pt] [font=N] -> tune / show the cursor overlay style", [this](const Args& a) {
+            auto fonts = loaded_fonts();
+            for (const auto& kv : a)
+            {
+                const auto eq = kv.find('=');
+                if (eq == std::string::npos) continue;
+                const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
+                if (k == "aa") m_wpainter.antialias = v != "0";
+                else if (k == "trail") m_trail_thick = std::stof(v);
+                else if (k == "cursor") m_cursor_thick = std::stof(v);
+                else if (k == "size") m_font_size = std::stoi(v);
+                else if (k == "font" && std::stoul(v) < fonts.size()) m_label_font = fonts[std::stoul(v)];
+            }
+            std::vector<std::string> names;
+            for (auto* f : fonts) names.push_back((f == label_font() ? "* " : "  ") + narrow(f->GetFullName()));
+            return "{\"ok\":true,\"aa\":" + std::string(m_wpainter.antialias ? "true" : "false") + ",\"trail\":" + std::to_string(m_trail_thick) +
+                   ",\"cursor\":" + std::to_string(m_cursor_thick) + ",\"size\":" + std::to_string(m_font_size) + ",\"fonts\":" + json_lines(names) + "}";
+        });
+
+        m_bridge.add("board-snap","-> base64 snapshot of the open puzzle's board (as sent in ENTER)", [](const Args&) {
+            auto* grid = current_grid();
+            if (!grid) return gcoop::json_error("not in a puzzle");
+            return "{\"ok\":true,\"puzzle\":" + gcoop::json_str(puzzle_path(current_cube())) + ",\"snapshot\":\"" +
+                   base64_encode(game::board_snapshot(grid)) + "\"}";
+        });
+
+        m_bridge.add("catch-grid-load", "on | status -> watch the next PuzzleGrid constructed (load a save after this)", [this](const Args& a) {
+            if (!a.empty() && a[0] == "on") m_catch_grid_load = true;
+            return "{\"ok\":true,\"armed\":" + std::string(m_catch_grid_load ? "true" : "false") + ",\"caught_grid\":" +
+                   gcoop::json_str(hex(m_caught_grid.load())) + "}";
+        });
+
+        m_bridge.add("exit", "-> close the open puzzle (as the Exit button does)", [](const Args&) {
+            auto* ui = puzzle_ui();
+            if (!ui || !current_cube()) return gcoop::json_error("not in a puzzle");
+            auto* fn = ui->GetFunctionByNameInChain(STR("BP_Close"));
+            if (!fn) return gcoop::json_error("no BP_Close");
+            return invoke(ui, fn, {});
+        });
+
+        m_bridge.add("outbox", "-> drain the local player's captured actions (text form)", [this](const Args&) {
+            std::vector<std::string> lines;
+            for (const auto& a : m_recorder.drain()) lines.push_back(a.to_text());
+            return "{\"ok\":true,\"actions\":" + json_lines(lines) + "}";
+        });
+
+        m_bridge.add("apply", "\"<action text>\" -> apply an action as if received from another player", [this](const Args& a) {
+            if (a.empty()) return gcoop::json_error("usage: apply \"<action text>\"");
+            std::string line;
+            for (size_t i = 0; i < a.size(); ++i) line += (i ? " " : "") + a[i];
+            actions::Action act;
+            if (!actions::Action::from_text(line, act)) return gcoop::json_error("cannot parse action");
+            return apply_action(act);
+        });
+
+        m_bridge.add("simlocal", "<on|off> -> treat replayed input as local (tests capture)", [](const Args& a) {
+            if (a.size() != 1) return gcoop::json_error("usage: simlocal <on|off>");
+            game::g_simulate_local = a[0] == "on";
+            return std::string("{\"ok\":true,\"simlocal\":") + (game::g_simulate_local ? "true" : "false") + "}";
+        });
+
+        m_bridge.add("funcptr", "<object> <Function> -> native function pointer (RVA) of a UFunction", [](const Args& a) {
+            if (a.size() != 2) return gcoop::json_error("usage: funcptr <object> <Function>");
+            auto* obj = resolve_object(a[0]);
+            if (!obj) return gcoop::json_error("object not found");
+            auto* fn = obj->GetFunctionByNameInChain(widen(a[1]).c_str());
+            if (!fn) return gcoop::json_error("no such function");
+            const auto p = reinterpret_cast<uintptr_t>(fn->GetFuncPtr());
+            return "{\"ok\":true,\"rva\":" + gcoop::json_str(hex(p - game::g_base)) + "}";
+        });
+
+        m_bridge.add("hover", "<x> <y> -> run one input frame at a grid point; dump widget bytes 0x3E0..0x440", [](const Args& a) {
+            if (a.size() != 2) return gcoop::json_error("usage: hover <x> <y>");
+            auto* gw = current_grid_widget();
+            if (!gw || !game::g_cursor_update_original) return gcoop::json_error("not in a puzzle or hook missing");
+            game::g_override_widget = gw;
+            game::g_override_x = std::stof(a[0]);
+            game::g_override_y = std::stof(a[1]);
+            game::input_frame(gw);
+            game::g_override_widget = nullptr;
+            auto snap = probe::take(reinterpret_cast<uintptr_t>(gw) + 0x3E0, 0x60);
+            std::string hexs;
+            for (size_t i = 0; i < snap.bytes.size(); ++i)
+            {
+                char buf[4];
+                snprintf(buf, sizeof(buf), "%02x", snap.bytes[i]);
+                hexs += buf;
+                if (i % 8 == 7) hexs += ' ';
+            }
+            return "{\"ok\":true,\"bytes_3e0\":\"" + hexs + "\"}";
+        });
+
+        m_bridge.add("drag", "<x1> <y1> <x2> <y2> [steps] [mode] [color] [button] -> replay press, move, release", [this](const Args& a) {
+            if (a.size() < 4) return gcoop::json_error("usage: drag <x1> <y1> <x2> <y2> [steps] [mode] [color] [button]");
+            auto* gw = current_grid_widget();
+            if (!gw) return gcoop::json_error("not in a puzzle");
+            const float x1 = std::stof(a[0]), y1 = std::stof(a[1]), x2 = std::stof(a[2]), y2 = std::stof(a[3]);
+            const int steps = a.size() > 4 ? std::clamp(to_int(a[4]), 1, 200) : 8;
+            auto [color, mode] = ui_color_mode(a, 5);
+            std::vector<std::pair<float, float>> pts;
+            for (int i = 0; i <= steps; ++i)
+            {
+                const float f = static_cast<float>(i) / steps;
+                pts.emplace_back(x1 + (x2 - x1) * f, y1 + (y2 - y1) * f);
+            }
+            const uint8_t left = a.size() > 7 ? static_cast<uint8_t>(to_int(a[7]) != 0) : 1;
+            if (!game::replay_gesture(gw, pts, color, mode, left)) return gcoop::json_error("replay unavailable (natives or hook missing)");
+            return "{\"ok\":true,\"points\":" + std::to_string(pts.size()) + "}";
+        });
+
+        m_bridge.add("call",
+                     "<object> <Function> [args...] -> call a UFunction; object = ClassName | /Path.Object | 0xaddr; "
+                     "args: numbers, true/false, \"quoted strings\", object refs",
+                     [](const Args& a) {
+                         if (a.size() < 2) return gcoop::json_error("usage: call <object> <Function> [args...]");
+                         auto* obj = resolve_object(a[0]);
+                         if (!obj) return gcoop::json_error("object not found: " + a[0]);
+                         auto* fn = obj->GetFunctionByNameInChain(widen(a[1]).c_str());
+                         if (!fn) return gcoop::json_error("no function " + a[1] + " on " + object_name(obj));
+                         return invoke(obj, fn, std::vector<std::string>(a.begin() + 2, a.end()));
+                     });
+
+        m_bridge.add("console", "\"<command>\" -> run an Unreal console command (e.g. shot, stat fps)", [](const Args& a) {
+            if (a.empty()) return gcoop::json_error("usage: console <command...>");
+            std::string cmd;
+            for (size_t i = 0; i < a.size(); ++i) cmd += (i ? " " : "") + a[i];
+            // APlayerController::ConsoleCommand isn't a UFunction in 4.27; use the Kismet library.
+            auto* lib = resolve_object("/Script/Engine.Default__KismetSystemLibrary");
+            auto* pc = UObjectGlobals::FindFirstOf(STR("PlayerController"));
+            if (!lib || !pc) return gcoop::json_error("KismetSystemLibrary or PlayerController missing");
+            auto* fn = lib->GetFunctionByNameInChain(STR("ExecuteConsoleCommand"));
+            if (!fn) return gcoop::json_error("no ExecuteConsoleCommand");
+            return invoke(lib, fn, {hex(reinterpret_cast<uintptr_t>(pc)), cmd, hex(reinterpret_cast<uintptr_t>(pc))});
+        });
+
+        m_bridge.add("puzzles", "[filter] -> puzzle cubes on the map (path, address)", [](const Args& a) {
+            auto cubes = all_instances_of(STR("/Script/Geri.PuzzleCube"));
+            std::vector<std::string> lines;
+            for (auto* c : cubes)
+            {
+                const std::string path = puzzle_path(c);
+                if (!a.empty() && path.find(a[0]) == std::string::npos) continue;
+                if (lines.size() < 60) lines.push_back(path + " @ " + hex(reinterpret_cast<uintptr_t>(c)));
+            }
+            return "{\"ok\":true,\"total\":" + std::to_string(cubes.size()) + ",\"puzzles\":" + json_lines(lines) + "}";
+        });
+
+        m_bridge.add("enter", "<puzzle path substring | 0xaddr> -> open a puzzle as if clicked on the map", [this](const Args& a) {
+            if (a.size() != 1) return gcoop::json_error("usage: enter <puzzle path substring | 0xaddr>");
+            UObject* cube = nullptr;
+            if (a[0].rfind("0x", 0) == 0) cube = resolve_object(a[0]);
+            else
+            {
+                for (auto* c : all_instances_of(STR("/Script/Geri.PuzzleCube")))
+                {
+                    if (puzzle_path(c).find(a[0]) != std::string::npos)
+                    {
+                        cube = c;
+                        break;
+                    }
+                }
+            }
+            if (!cube) return gcoop::json_error("no puzzle matches " + a[0]);
+            if (game::enter_cube(cube, false))
+                return "{\"ok\":true,\"cube\":" + gcoop::json_str(object_name(cube)) + ",\"via\":\"direct\"}";
+            if (!UObjectGlobals::FindFirstOf(STR("GeriMapCamera")) || !UObjectGlobals::FindFirstOf(STR("GeriPlayerController")))
+                return gcoop::json_error("map camera or player controller missing");
+            // The camera clicks whatever it has focused, but its per-frame hover trace replaces
+            // FocusedObject. Hold the focus on the cube for ~1 s (re-applied every pump) and
+            // press/release the mouse inside that window; see pump_enter().
+            m_enter_cube = cube;
+            m_enter_started = GetTickCount64();
+            m_enter_phase = 0;
+            return "{\"ok\":true,\"cube\":" + gcoop::json_str(object_name(cube)) + ",\"note\":\"clicking over the next second\"}";
+        });
+
+        m_bridge.add("props", "<object> [filter] -> list reflected properties and functions of an object's class", [](const Args& a) {
+            if (a.empty()) return gcoop::json_error("usage: props <object> [filter]");
+            auto* obj = resolve_object(a[0]);
+            if (!obj) return gcoop::json_error("object not found: " + a[0]);
+            const std::string filter = a.size() > 1 ? a[1] : "";
+            std::vector<std::string> lines;
+            for (FProperty* p : TFieldRange<FProperty>(obj->GetClassPrivate(), EFieldIterationFlags::IncludeSuper))
+            {
+                const std::string n = narrow(p->GetName());
+                if (!filter.empty() && n.find(filter) == std::string::npos) continue;
+                lines.push_back("prop " + n + " +" + hex(p->GetOffset_ForInternal()));
+            }
+            for (UFunction* f : TFieldRange<UFunction>(obj->GetClassPrivate(), EFieldIterationFlags::IncludeSuper))
+            {
+                const std::string n = narrow(f->GetName());
+                if (!filter.empty() && n.find(filter) == std::string::npos) continue;
+                lines.push_back("func " + n);
+            }
+            return "{\"ok\":true,\"object\":" + gcoop::json_str(object_name(obj)) + ",\"members\":" + json_lines(lines) + "}";
+        });
+
+        m_bridge.add("find", "<Class> -> instances of a class (first 30)", [](const Args& a) {
+            if (a.size() != 1) return gcoop::json_error("usage: find <Class>");
+            std::vector<UObject*> objs;
+            UObjectGlobals::FindAllOf(widen(a[0]).c_str(), objs);
+            std::vector<std::string> names;
+            for (size_t i = 0; i < objs.size() && i < 30; ++i) names.push_back(narrow(objs[i]->GetFullName()) + " @ " + hex(reinterpret_cast<uintptr_t>(objs[i])));
+            return "{\"ok\":true,\"count\":" + std::to_string(objs.size()) + ",\"objects\":" + json_lines(names) + "}";
+        });
+
+        m_bridge.add("events", "[since] -> recent puzzle events (BPI_*), numbered", [this](const Args& a) {
+            const uint64_t since = a.empty() ? 0 : std::stoull(a[0]);
+            std::vector<std::string> lines;
+            {
+                std::lock_guard lock(m_journal_mutex);
+                for (const auto& e : m_journal)
+                    if (std::stoull(e.substr(0, e.find(' '))) > since) lines.push_back(e);
+            }
+            return "{\"ok\":true,\"latest\":" + std::to_string(m_journal_seq) + ",\"events\":" + json_lines(lines) + "}";
+        });
+
+        m_bridge.add("peek", "<grid|widget|0xaddr> <offset> <count> -> raw bytes as hex", [](const Args& a) {
+            if (a.size() != 3) return gcoop::json_error("usage: peek <grid|widget|0xaddr> <offset> <count>");
+            uintptr_t base = 0;
+            if (a[0] == "grid") base = reinterpret_cast<uintptr_t>(current_grid());
+            else if (a[0] == "widget") base = reinterpret_cast<uintptr_t>(current_grid_widget());
+            else base = static_cast<uintptr_t>(std::stoull(a[0], nullptr, 0));
+            if (!base) return gcoop::json_error("no such object right now");
+            const int count = std::clamp(to_int(a[2]), 1, 4096);
+            auto snap = probe::take(base + to_int(a[1]), count);
+            std::string hexs;
+            for (uint8_t b : snap.bytes)
+            {
+                char buf[4];
+                snprintf(buf, sizeof(buf), "%02x", b);
+                hexs += buf;
+            }
+            return "{\"ok\":true,\"address\":" + gcoop::json_str(hex(base + to_int(a[1]))) + ",\"bytes\":\"" + hexs + "\"}";
+        });
+
+        m_bridge.add("snapshot", "[grid|widget] -> remember the object's memory for a later diff", [this](const Args& a) {
+            const bool widget = !a.empty() && a[0] == "widget";
+            auto* obj = widget ? current_grid_widget() : current_grid();
+            if (!obj) return gcoop::json_error("not in a puzzle");
+            m_snapshot = probe::take(reinterpret_cast<uintptr_t>(obj), widget ? kWidgetObjectSize : kGridObjectSize);
+            m_have_snapshot = true;
+            return "{\"ok\":true,\"fields\":" + json_lines(probe::describe(m_snapshot)) + "}";
+        });
+
+        m_bridge.add("diff", "-> byte changes since the last snapshot (then re-snapshots)", [this](const Args&) {
+            if (!m_have_snapshot) return gcoop::json_error("take a snapshot first");
+            auto now = probe::take(m_snapshot.object, m_snapshot.bytes.size());
+            auto lines = probe::diff(m_snapshot, now);
+            m_snapshot = std::move(now);
+            return "{\"ok\":true,\"changes\":" + json_lines(lines) + "}";
+        });
+
+        m_bridge.add("watch", "<grid|widget|0xaddr> <offset> | off -> hardware write watch (4 bytes)", [this](const Args& a) {
+            if (a.size() == 1 && a[0] == "off")
+            {
+                const bool ok = probe::disarm(m_game_thread);
+                return std::string("{\"ok\":") + (ok ? "true" : "false") + "}";
+            }
+            if (a.size() != 2) return gcoop::json_error("usage: watch <grid|widget|0xaddr> <offset> | watch off");
+            uintptr_t base = 0;
+            if (a[0] == "grid") base = reinterpret_cast<uintptr_t>(current_grid());
+            else if (a[0] == "widget") base = reinterpret_cast<uintptr_t>(current_grid_widget());
+            else base = static_cast<uintptr_t>(std::stoull(a[0], nullptr, 0));
+            if (!base) return gcoop::json_error("no such object right now");
+            const uintptr_t addr = (base + to_int(a[1])) & ~uintptr_t{3};
+            const bool ok = probe::arm(m_game_thread, addr);
+            return std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"address\":" + gcoop::json_str(hex(addr)) + "}";
+        });
+
+        m_bridge.add("hits", "-> call stacks recorded by the watch since last asked", [](const Args&) {
+            return "{\"ok\":true,\"hits\":" + json_lines(probe::take_new_hits()) + "}";
+        });
+    }
+};
+
+#define GLIMMITH_COOP_API __declspec(dllexport)
+extern "C"
+{
+    GLIMMITH_COOP_API CppUserModBase* start_mod()
+    {
+        return new GlimmithCoopNative();
+    }
+
+    GLIMMITH_COOP_API void uninstall_mod(CppUserModBase* mod)
+    {
+        delete mod;
+    }
+}

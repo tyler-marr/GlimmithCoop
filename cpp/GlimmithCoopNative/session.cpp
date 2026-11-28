@@ -1,0 +1,641 @@
+#include "session.hpp"
+
+#include <cmath>
+#include <sstream>
+
+namespace session
+{
+    namespace
+    {
+        std::string sanitize_name(std::string n)
+        {
+            for (char& c : n)
+                if (c == ' ' || c == ',' || c == ':' || c < 0x20) c = '_';
+            return n.empty() ? "player" : n;
+        }
+
+        std::string json_escape(const std::string& s)
+        {
+            std::string o;
+            for (char c : s)
+            {
+                if (c == '"' || c == '\\') o += '\\';
+                if (static_cast<unsigned char>(c) >= 0x20) o += c;
+            }
+            return o;
+        }
+
+        std::string hex64(uint64_t v)
+        {
+            char buf[24];
+            snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(v));
+            return buf;
+        }
+
+        constexpr uint64_t kOpenRetryMs = 3000;
+        constexpr uint64_t kOpenGiveUpMs = 30000;
+    } // namespace
+
+    void Session::note(const std::string& msg)
+    {
+        m_log.push_back(msg);
+        if (m_log.size() > 100) m_log.pop_front();
+        if (m_game.log) m_game.log(msg);
+    }
+
+    void Session::host(std::unique_ptr<net::Transport> t)
+    {
+        leave();
+        m_transport = std::move(t);
+        m_my_id = 0;
+        m_seq = 0;
+        m_epoch = 1;
+        m_players = {{0, sanitize_name(m_name)}};
+        m_hash_at.clear();
+        m_stats = {};
+        m_host_puzzle = m_game.current_puzzle();
+        if (!m_host_puzzle.empty()) m_game.set_undo_floor(true);
+        note("hosting: " + m_transport->describe());
+    }
+
+    void Session::join(std::unique_ptr<net::Transport> t)
+    {
+        leave();
+        m_transport = std::move(t);
+        m_my_id = -1; // until WELCOME
+        m_seq = 0;
+        m_epoch = 0;
+        m_pending.clear();
+        m_buffer.clear();
+        m_follow = Follow::Idle;
+        m_next_cseq = 1;
+        m_hash_sent_seq = 0;
+        m_depth_mark = 0;
+        m_stats = {};
+        m_transport->send(0, "HELLO " + std::to_string(kProtocol) + " " + sanitize_name(m_name));
+        note("joining: " + m_transport->describe());
+    }
+
+    void Session::leave()
+    {
+        if (!m_transport) return;
+        broadcast("BYE");
+        m_transport->close();
+        m_transport.reset();
+        m_players.clear();
+        m_cursors.clear();
+        m_pending.clear();
+        m_buffer.clear();
+        m_follow = Follow::Idle;
+        m_game.set_undo_floor(false);
+        note("left session");
+    }
+
+    void Session::broadcast(const std::string& line)
+    {
+        if (!m_transport) return;
+        if (!m_transport->is_host())
+        {
+            m_transport->send(0, line);
+            return;
+        }
+        for (const auto& [id, name] : m_players)
+            if (id != 0) m_transport->send(id, line);
+    }
+
+    void Session::send_players()
+    {
+        std::string s = "PLAYERS ";
+        bool first = true;
+        for (const auto& [id, name] : m_players)
+        {
+            if (!first) s += ",";
+            first = false;
+            s += std::to_string(id) + ":" + name;
+        }
+        broadcast(s);
+    }
+
+    // ---------------- host ----------------
+
+    void Session::host_send_enter(int peer)
+    {
+        if (m_host_puzzle.empty() || !m_game.in_puzzle()) return;
+        const std::string line = "ENTER " + std::to_string(m_epoch) + " " + std::to_string(m_seq) + " " + m_host_puzzle + " " +
+                                 m_game.snapshot();
+        if (peer < 0) broadcast(line);
+        else m_transport->send(peer, line);
+    }
+
+    void Session::host_order(int player_id, int cseq, const actions::Action& a, bool apply_locally)
+    {
+        if (m_host_puzzle.empty() || !m_game.in_puzzle())
+        {
+            note("drop action from player " + std::to_string(player_id) + ": host has no puzzle open");
+            return;
+        }
+        if (apply_locally)
+        {
+            m_game.apply(a);
+            ++m_stats.remote_applied;
+        }
+        ++m_seq;
+        broadcast("ORDER " + std::to_string(m_epoch) + " " + std::to_string(m_seq) + " " + std::to_string(player_id) + " " +
+                  std::to_string(cseq) + " " + a.to_text());
+    }
+
+    void Session::on_local_enter(const std::string& puzzle)
+    {
+        if (!m_transport) return;
+        if (m_transport->is_host())
+        {
+            ++m_epoch;
+            m_seq = 0;
+            m_hash_at.clear();
+            m_host_puzzle = puzzle;
+            m_game.set_undo_floor(true);
+            host_send_enter(-1);
+            note("host opened " + puzzle + " (epoch " + std::to_string(m_epoch) + ")");
+            return;
+        }
+        // A client that wandered off and opened the host's puzzle again asks to resync.
+        if (m_follow == Follow::Idle && !m_target_puzzle.empty() && puzzle == m_target_puzzle) m_transport->send(0, "SYNC");
+    }
+
+    void Session::on_local_exit()
+    {
+        if (!m_transport) return;
+        if (m_transport->is_host())
+        {
+            if (m_host_puzzle.empty()) return;
+            m_host_puzzle.clear();
+            m_game.set_undo_floor(false);
+            broadcast("EXIT " + std::to_string(m_epoch));
+            note("host closed the puzzle");
+            return;
+        }
+        if (m_follow == Follow::Synced)
+        {
+            // The client left the host's puzzle on their own: stop applying moves until they
+            // come back (on_local_enter sends SYNC) or the host opens another puzzle.
+            m_follow = Follow::Idle;
+            m_pending.clear();
+            m_game.set_undo_floor(false);
+            note("left the host's puzzle; moves paused until you rejoin it");
+        }
+    }
+
+    // ---------------- client ----------------
+
+    void Session::client_on_order(int seq, int player_id, int cseq, const actions::Action& a)
+    {
+        if (seq != m_seq + 1) note("warning: sequence gap " + std::to_string(m_seq) + " -> " + std::to_string(seq));
+        m_seq = seq;
+
+        if (player_id == m_my_id)
+        {
+            if (!m_pending.empty() && m_pending.front().cseq == cseq)
+            {
+                m_pending.pop_front();
+            }
+            else
+            {
+                note("desync: confirmation for cseq " + std::to_string(cseq) + " not at head of pending");
+                ++m_stats.desyncs;
+            }
+            return;
+        }
+
+        if (m_pending.empty())
+        {
+            m_game.apply(a);
+            ++m_stats.remote_applied;
+            m_depth_mark = m_game.depth();
+            return;
+        }
+
+        // Rollback: take back our unconfirmed actions (newest first), apply the remote action,
+        // then re-apply ours, re-measuring each one's undo-history delta.
+        ++m_stats.rollbacks;
+        for (auto it = m_pending.rbegin(); it != m_pending.rend(); ++it)
+            if (it->delta != 0) m_game.step_history(it->delta);
+        m_game.apply(a);
+        ++m_stats.remote_applied;
+        for (auto& p : m_pending)
+        {
+            const int32_t before = m_game.depth();
+            m_game.apply(p.action);
+            p.delta = m_game.depth() - before;
+        }
+        m_depth_mark = m_game.depth();
+        note("rollback: remote seq " + std::to_string(seq) + " ordered before " + std::to_string(m_pending.size()) +
+             " pending action(s)");
+    }
+
+    // Drives a client towards the host's puzzle: close another puzzle, open the target, load.
+    void Session::client_follow_tick()
+    {
+        if (m_follow != Follow::Opening) return;
+        const uint64_t now = m_game.now_ms();
+        const std::string open = m_game.current_puzzle();
+        if (open == m_target_puzzle && m_game.in_puzzle())
+        {
+            client_finish_sync();
+            return;
+        }
+        if (now - m_opening_since > kOpenGiveUpMs)
+        {
+            m_follow = Follow::Idle;
+            note("could not open " + m_target_puzzle + " (is it locked on this save?)");
+            return;
+        }
+        if (now - m_last_open_attempt < kOpenRetryMs) return;
+        m_last_open_attempt = now;
+        if (!open.empty())
+        {
+            note("closing " + open + " to follow the host");
+            m_game.close_puzzle();
+        }
+        else if (!m_game.open_puzzle(m_target_puzzle))
+        {
+            note("puzzle not found on this map: " + m_target_puzzle);
+            m_follow = Follow::Idle;
+        }
+    }
+
+    void Session::client_finish_sync()
+    {
+        if (!m_game.load_snapshot(m_target_snapshot))
+        {
+            note("could not load the host's board for " + m_target_puzzle + " (grid size differs?)");
+            m_follow = Follow::Idle;
+            return;
+        }
+        m_game.set_undo_floor(true);
+        m_pending.clear();
+        m_depth_mark = m_game.depth();
+        m_seq = m_target_seq;
+        m_hash_sent_seq = 0;
+        m_follow = Follow::Synced;
+        ++m_stats.syncs;
+        note("synced to the host's board in " + m_target_puzzle + " at seq " + std::to_string(m_target_seq));
+        std::vector<Buffered> buffered;
+        buffered.swap(m_buffer);
+        for (const auto& b : buffered)
+            if (b.seq > m_seq) client_on_order(b.seq, b.player_id, b.cseq, b.action);
+    }
+
+    // ---------------- cursors ----------------
+
+    bool Session::shared_board() const
+    {
+        if (!m_transport) return false;
+        if (m_transport->is_host()) return !m_host_puzzle.empty();
+        return m_follow == Follow::Synced;
+    }
+
+    void Session::send_cursor(const std::string& payload)
+    {
+        if (!m_transport) return;
+        if (m_transport->is_host())
+            broadcast("CURS 0 " + std::to_string(m_epoch) + " " + payload);
+        else if (m_my_id >= 0)
+            m_transport->send(0, "CUR " + std::to_string(m_epoch) + " " + payload);
+    }
+
+    void Session::store_cursor(int pid, int epoch, const std::string& payload)
+    {
+        std::istringstream in(payload);
+        char kind = 'N';
+        in >> kind;
+        auto& c = m_cursors[pid];
+        const uint64_t now = m_game.now_ms();
+        c.updated = now;
+        c.epoch = epoch;
+        if (kind == 'P')
+        {
+            float x = 0, y = 0;
+            int pressed = 0;
+            in >> x >> y >> pressed;
+            const bool was = c.kind == 'P' && c.pressed;
+            if (pressed && !was) c.trail.clear();          // a new press starts a new trail
+            if (!pressed && was) c.released_at = now;       // trail fades after release
+            if (pressed)
+            {
+                if (c.trail.empty() || std::abs(c.trail.back().first - x) + std::abs(c.trail.back().second - y) > 0.02f)
+                    if (c.trail.size() < 2000) c.trail.emplace_back(x, y);
+            }
+            c.kind = 'P';
+            c.x = x;
+            c.y = y;
+            c.pressed = pressed != 0;
+        }
+        else if (kind == 'M')
+        {
+            in >> c.x >> c.y >> c.z;
+            c.kind = 'M';
+            c.pressed = false;
+            c.trail.clear();
+        }
+        else
+        {
+            c.kind = 'N';
+            c.pressed = false;
+            c.trail.clear();
+        }
+    }
+
+    void Session::expire_cursors(uint64_t now)
+    {
+        for (auto it = m_cursors.begin(); it != m_cursors.end();)
+        {
+            auto& c = it->second;
+            if (!c.pressed && !c.trail.empty() && c.released_at && now - c.released_at > 600) c.trail.clear();
+            if (now - c.updated > 5000 || !m_players.count(it->first)) it = m_cursors.erase(it);
+            else ++it;
+        }
+    }
+
+    // ---------------- messages ----------------
+
+    void Session::on_line(int peer, const std::string& line)
+    {
+        std::istringstream in(line);
+        std::string cmd;
+        in >> cmd;
+        auto rest = [&]() {
+            std::string r;
+            std::getline(in, r);
+            if (!r.empty() && r[0] == ' ') r.erase(0, 1);
+            return r;
+        };
+
+        if (m_transport->is_host())
+        {
+            if (cmd == "HELLO")
+            {
+                int proto = 0;
+                std::string name;
+                in >> proto >> name;
+                if (proto != kProtocol)
+                {
+                    m_transport->send(peer, "BYE protocol mismatch (host " + std::to_string(kProtocol) + ")");
+                    note("rejected peer " + std::to_string(peer) + ": protocol " + std::to_string(proto));
+                    return;
+                }
+                if (m_players.size() >= 4)
+                {
+                    m_transport->send(peer, "BYE session full");
+                    return;
+                }
+                m_players[peer] = sanitize_name(name);
+                m_transport->send(peer, "WELCOME " + std::to_string(peer) + " " + m_players[0] + " " + std::to_string(m_epoch) +
+                                            " " + std::to_string(m_seq));
+                send_players();
+                host_send_enter(peer);
+                note("player " + std::to_string(peer) + " joined: " + m_players[peer]);
+            }
+            else if (cmd == "SYNC")
+            {
+                host_send_enter(peer);
+            }
+            else if (cmd == "CUR")
+            {
+                int epoch = 0;
+                in >> epoch;
+                const std::string payload = rest();
+                store_cursor(peer, epoch, payload);
+                const std::string relay = "CURS " + std::to_string(peer) + " " + std::to_string(epoch) + " " + payload;
+                for (const auto& [id, name] : m_players)
+                    if (id != 0 && id != peer) m_transport->send(id, relay);
+            }
+            else if (cmd == "SUBMIT")
+            {
+                int epoch = 0, cseq = 0;
+                in >> epoch >> cseq;
+                actions::Action a;
+                if (epoch != m_epoch) return; // from a previous puzzle: drop
+                if (!actions::Action::from_text(rest(), a))
+                {
+                    note("bad SUBMIT from " + std::to_string(peer));
+                    return;
+                }
+                host_order(peer, cseq, a, true);
+            }
+            else if (cmd == "HASH")
+            {
+                int epoch = 0, seq = 0;
+                std::string h;
+                in >> epoch >> seq >> h;
+                auto it = m_hash_at.find(seq);
+                if (epoch == m_epoch && it != m_hash_at.end() && hex64(it->second) != h)
+                {
+                    ++m_stats.desyncs;
+                    m_transport->send(peer, "DESYNC " + std::to_string(m_epoch) + " " + std::to_string(seq) + " " + hex64(it->second));
+                    note("DESYNC with player " + std::to_string(peer) + " at seq " + std::to_string(seq) + ": theirs " + h + " ours " +
+                         hex64(it->second));
+                }
+            }
+            else if (cmd == "BYE")
+            {
+                m_players.erase(peer);
+                send_players();
+                note("player " + std::to_string(peer) + " left");
+            }
+            return;
+        }
+
+        // client
+        if (cmd == "WELCOME")
+        {
+            std::string host_name;
+            int epoch = 0, seq = 0;
+            in >> m_my_id >> host_name >> epoch >> seq;
+            m_epoch = epoch;
+            m_seq = seq;
+            note("welcomed as player " + std::to_string(m_my_id) + " by " + host_name);
+        }
+        else if (cmd == "PLAYERS")
+        {
+            m_players.clear();
+            std::string list = rest(), item;
+            std::istringstream items(list);
+            while (std::getline(items, item, ','))
+            {
+                const auto colon = item.find(':');
+                if (colon != std::string::npos) m_players[std::stoi(item.substr(0, colon))] = item.substr(colon + 1);
+            }
+        }
+        else if (cmd == "ENTER")
+        {
+            int epoch = 0, seq = 0;
+            std::string puzzle, snap;
+            in >> epoch >> seq >> puzzle >> snap;
+            m_epoch = epoch;
+            m_target_puzzle = puzzle;
+            m_target_snapshot = snap;
+            m_target_seq = seq;
+            m_buffer.clear();
+            m_pending.clear();
+            m_follow = Follow::Opening;
+            m_opening_since = m_game.now_ms();
+            m_last_open_attempt = 0;
+            note("host is in " + puzzle + " (epoch " + std::to_string(epoch) + "): following");
+            client_follow_tick();
+        }
+        else if (cmd == "EXIT")
+        {
+            int epoch = 0;
+            in >> epoch;
+            if (epoch != m_epoch) return;
+            const bool was_following = m_follow != Follow::Idle;
+            m_follow = Follow::Idle;
+            m_target_puzzle.clear();
+            m_buffer.clear();
+            m_pending.clear();
+            m_game.set_undo_floor(false);
+            if (was_following && !m_game.current_puzzle().empty()) m_game.close_puzzle();
+            note("host closed the puzzle");
+        }
+        else if (cmd == "ORDER")
+        {
+            int epoch = 0, seq = 0, pid = 0, cseq = 0;
+            in >> epoch >> seq >> pid >> cseq;
+            if (epoch != m_epoch) return; // a previous puzzle's move
+            actions::Action a;
+            if (!actions::Action::from_text(rest(), a))
+            {
+                note("bad ORDER " + std::to_string(seq));
+                return;
+            }
+            if (m_follow == Follow::Opening) m_buffer.push_back({seq, pid, cseq, a});
+            else if (m_follow == Follow::Synced) client_on_order(seq, pid, cseq, a);
+            // Idle (wandered off): ignore; SYNC on return brings a fresh snapshot.
+        }
+        else if (cmd == "CURS")
+        {
+            int pid = 0, epoch = 0;
+            in >> pid >> epoch;
+            if (pid != m_my_id) store_cursor(pid, epoch, rest());
+        }
+        else if (cmd == "DESYNC")
+        {
+            ++m_stats.desyncs;
+            note("host reports desync: " + line);
+        }
+        else if (cmd == "BYE")
+        {
+            note("host closed the session: " + line);
+        }
+    }
+
+    void Session::tick(std::vector<actions::Action> local)
+    {
+        if (!m_transport) return;
+
+        // 1. Local actions (already applied by the game).
+        if (m_transport->is_host())
+        {
+            for (auto& a : local)
+            {
+                host_order(0, 0, a, false);
+                ++m_stats.local_sent;
+            }
+        }
+        else
+        {
+            for (auto& a : local)
+            {
+                if (m_my_id < 0 || m_follow != Follow::Synced) continue; // not in the shared puzzle
+                const int delta = (a.depth_after >= 0 ? a.depth_after : m_game.depth()) - m_depth_mark;
+                m_depth_mark += delta;
+                const int cseq = m_next_cseq++;
+                m_pending.push_back({cseq, a, delta});
+                m_transport->send(0, "SUBMIT " + std::to_string(m_epoch) + " " + std::to_string(cseq) + " " + a.to_text());
+                ++m_stats.local_sent;
+            }
+        }
+
+        // 2. Network input.
+        std::vector<net::Event> events;
+        m_transport->poll(events);
+        for (const auto& e : events)
+        {
+            switch (e.kind)
+            {
+            case net::Event::Kind::Connected:
+                if (m_transport->is_host()) note("peer " + std::to_string(e.peer) + " connected");
+                break;
+            case net::Event::Kind::Disconnected:
+                if (m_transport->is_host())
+                {
+                    m_players.erase(e.peer);
+                    send_players();
+                    note("peer " + std::to_string(e.peer) + " disconnected");
+                }
+                else
+                {
+                    note("disconnected from host");
+                }
+                break;
+            case net::Event::Kind::Line:
+                on_line(e.peer, e.line);
+                break;
+            }
+            if (!m_transport) return;
+        }
+
+        // 3. Follow the host.
+        if (!m_transport->is_host()) client_follow_tick();
+
+        // 4. Hashes for divergence detection.
+        if (m_transport->is_host())
+        {
+            if (!m_host_puzzle.empty() && m_game.in_puzzle() && m_seq > 0 && m_hash_at.find(m_seq) == m_hash_at.end())
+            {
+                m_hash_at[m_seq] = m_game.board_hash();
+                while (m_hash_at.size() > 256) m_hash_at.erase(m_hash_at.begin());
+            }
+        }
+        else if (m_follow == Follow::Synced && m_pending.empty() && m_seq > m_hash_sent_seq && m_my_id >= 0 && m_game.in_puzzle())
+        {
+            m_hash_sent_seq = m_seq;
+            m_transport->send(0, "HASH " + std::to_string(m_epoch) + " " + std::to_string(m_seq) + " " + hex64(m_game.board_hash()));
+        }
+    }
+
+    std::string Session::status_json() const
+    {
+        std::string s = "{\"active\":" + std::string(active() ? "true" : "false");
+        if (m_transport)
+        {
+            s += ",\"role\":\"" + std::string(m_transport->is_host() ? "host" : "client") + "\"";
+            s += ",\"transport\":\"" + json_escape(m_transport->describe()) + "\"";
+        }
+        const char* follow = m_follow == Follow::Synced ? "synced" : m_follow == Follow::Opening ? "opening" : "idle";
+        s += ",\"my_id\":" + std::to_string(m_my_id) + ",\"epoch\":" + std::to_string(m_epoch) + ",\"seq\":" + std::to_string(m_seq);
+        s += ",\"puzzle\":\"" + json_escape(is_host() ? m_host_puzzle : m_target_puzzle) + "\",\"follow\":\"" + follow + "\"";
+        s += ",\"pending\":" + std::to_string(m_pending.size()) + ",\"buffered\":" + std::to_string(m_buffer.size());
+        s += ",\"rollbacks\":" + std::to_string(m_stats.rollbacks) + ",\"desyncs\":" + std::to_string(m_stats.desyncs);
+        s += ",\"syncs\":" + std::to_string(m_stats.syncs);
+        s += ",\"remote_applied\":" + std::to_string(m_stats.remote_applied) + ",\"local_sent\":" + std::to_string(m_stats.local_sent);
+        s += ",\"players\":{";
+        bool first = true;
+        for (const auto& [id, name] : m_players)
+        {
+            if (!first) s += ",";
+            first = false;
+            s += "\"" + std::to_string(id) + "\":\"" + json_escape(name) + "\"";
+        }
+        s += "},\"log\":[";
+        first = true;
+        const size_t start = m_log.size() > 15 ? m_log.size() - 15 : 0;
+        for (size_t i = start; i < m_log.size(); ++i)
+        {
+            if (!first) s += ",";
+            first = false;
+            s += "\"" + json_escape(m_log[i]) + "\"";
+        }
+        return s + "]}";
+    }
+} // namespace session

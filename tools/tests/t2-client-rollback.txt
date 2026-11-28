@@ -1,0 +1,12 @@
+# Test 2: this fake peer hosts, the game joins (net join-dev 27701).
+# The game makes a local merge of row-12 cells 3..6 in colour 4 (L) while we hold its SUBMIT.
+# We order our own merge of cells 6..8 in colour 5 (R) FIRST, then release L. The game must roll
+# back L, apply R, and re-apply L, ending exactly as "R then L" applied from scratch.
+hold
+expect ^HELLO 5000
+expect ^SUBMIT 1 1 G 1 4 8000
+order G 1 5 1 6.500,12.500 6.750,12.500 7.000,12.500 7.250,12.500 7.500,12.500 7.750,12.500 8.000,12.500 8.250,12.500 8.500,12.500
+release
+wait 1500
+# the game should report a board hash for the last sequence
+expect ^HASH 1 2 3000

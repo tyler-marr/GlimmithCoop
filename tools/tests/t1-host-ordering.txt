@@ -1,0 +1,10 @@
+# Test 1: the game hosts (net host-dev 27700), this fake peer is a client.
+# While this runs, the test driver makes one local merge drag in the game (row 13).
+expect ^WELCOME 3000
+expect ^PLAYERS 3000
+# our action: a border line along row 12 (should be applied by the host and ordered back to us)
+submit G 2 0 1 3.050,12.000 4.000,12.000 5.000,12.000 6.950,12.000
+expect ^ORDER 1 \d+ 1 1 G 2 0 1 3000
+wait 2500
+# the host's own local action must be ordered and broadcast to us
+expect ^ORDER 1 \d+ 0 0 G 1 4 1 6000

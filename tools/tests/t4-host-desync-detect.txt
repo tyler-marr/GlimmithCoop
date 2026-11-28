@@ -1,0 +1,8 @@
+# Test 4: the game hosts; this client submits one action, then reports a WRONG board hash for
+# that sequence. The host must answer DESYNC (and must not for a correct hash later).
+expect ^WELCOME 3000
+submit G 2 0 1 10.500,8.000
+expect ^ORDER 1 1 1 1 3000
+wait 500
+send HASH 1 1 0000000000000bad
+expect ^DESYNC 1 1 3000

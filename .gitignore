@@ -1,0 +1,9 @@
+# build output and packages (packages go on GitHub Releases)
+cpp/build/
+cpp/*.log
+dist/
+# personal saves and local research dumps (disassembly of the game is not ours to publish)
+save-backups/
+tools/disasm/
+*.png
+*.log

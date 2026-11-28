@@ -1,0 +1,267 @@
+# GlimmithCoop — research notes
+
+## Co-op design (decided 2026-11-28)
+- 2-4 players, Steam networking; host clicks "Host co-op" menu button, friends join via Steam invite.
+- Follow the host: host opens a puzzle -> everyone is pulled into it. Map camera stays free; all
+  players' cursors are visible on the map and in puzzles.
+- Progress: the shared board is written into every player's save; a solve counts for everyone.
+- Sync every puzzle action (borders, no-border marks, erase, cell paint, undo/redo, restart) and
+  hand-drawn notes (shared; anyone can erase anyone's).
+- Per-puzzle icon showing which players have completed it.
+- Internal test tools: fake peer + move replay so features can be tested without a second PC.
+
+Co-op mod for The Artisan of Glimmith (Steam app 4160210): two players solve the same puzzle together.
+
+## Game facts
+- Unreal Engine 4.27.2 (CL-17735300), internal project name `Geri`, shipping build, paks unencrypted (pak v11).
+- OnlineSubsystemSteam compiled in; game itself is single-player only.
+- The game's Steam Workshop is for level-editor puzzles only; it can't distribute code mods.
+- Modding framework: UE4SS v4.0.0 in `Geri\Binaries\Win64` (`dwmapi.dll` + `ue4ss\`).
+
+## Puzzle state (from CXX header dump)
+- `APuzzleCube` (BP: `/Game/AGeri/Puzzles/PuzzleCube.PuzzleCube_C`) owns `UPuzzleGrid* PuzzleGrid` at 0x500.
+- `UPuzzleGrid` live state is native and not reflected (object size 0x7C0, only rule arrays exposed).
+  `SaveToString()` returns `TArray<FString>`.
+- Saved state per puzzle: `FPuzzleSaveData { PuzzleID, PuzzleVersion, HasBeenSolved, HasBeenOpened,
+  TArray<int32> CellColors, TArray<int32> StableComponentIDs, TArray<EEdgeState> EdgeStates }`,
+  kept in `UPuzzleManager.ActiveSaveData.PuzzleData` (TMap<FString, FPuzzleSaveData>).
+- `EEdgeState`: 0 Unknown, 1 GivenBorder, 2 Border, 3 NoBorder, 4 Null.
+- Change notifications (no parameters): `BPI_OnBorderPlaced/Unplaced/Erased/Unerased`,
+  `BPI_OnCellColorChanged`, `BPI_OnUndo`, `BPI_OnRestart`, `BPI_OnEnter/Exit`, `BPI_OnPuzzleSolved`.
+- Current puzzle: `PuzzleUIWidget.CurrentPuzzleCube` or `GeriMapCamera.PuzzleActor`.
+- `AGeriPlayerController::SimulateLeftMouseDown/Up` exist (fallback for replaying input).
+
+## Probe run 1 (2026-11-28), puzzle Zone2/3-all-regions-same/0763.puz
+- All 10 BP event hooks fire as expected.
+- `ActiveSaveData.PuzzleData[<puzzle path>]` is only written on exit, not per move.
+- 16x16 puzzle: 256 CellColors, 544 EdgeStates (= 2*16*17). CellColors -1 = outside the shape.
+- `SaveToString()` returns 73 entries; the probe didn't unwrap them (fixed for run 2).
+
+## Probe run 2 (2026-11-28)
+- `SaveToString()` = the .puz file text (VERSION, DIFFICULTY, rules, DIMENSIONS, ASCII PUZZLE grid and
+  full SOLUTION). Static; never reflects player moves. Not usable for sync.
+- Two borders drawn -> EdgeStates[314], [315] went 0 -> 2 on exit (adjacent indices = adjacent edges).
+- F8 wrote EdgeStates[278] = 2 and read back 2, but on re-entry and exit it was 0 again.
+  Either `v:get()` in TMap:ForEach hands back a copy, or the game keeps the grid in memory and
+  overwrites save data from it. Either way, save-data writes don't apply moves.
+
+## Conclusion so far
+Live puzzle state lives only in native `UPuzzleGrid` memory (unreflected, 0x110..0x7B8), which Lua
+can't read or write. Real-time co-op needs a native (C++) component.
+Tooling on this PC: Visual Studio 2022 + 2026 Community, git. No cmake/xmake.
+
+## C++ side (cpp/)
+- RE-UE4SS cloned at tag v4.0.0 (30afe5f, same as installed build) with submodules; GitHub SSH
+  account already has UEPseudo access. CMake 4.4.4 installed via winget. MSVC 14.44, Rust 1.93.
+- Build: `cmake -B build -G "Visual Studio 17 2022" -A x64` then
+  `cmake --build build --config Game__Shipping__Win64 --target GlimmithCoopNative`
+  (add `C:\Program Files\CMake\bin` to PATH). First configure ~2 min.
+- `deploy.ps1` installs the DLL as `ue4ss\Mods\GlimmithCoopNative\dlls\main.dll` + `enabled.txt`.
+- Probe v0.1: on each puzzle event, snapshots UPuzzleGrid (0x7C0 bytes) and every TArray-shaped
+  field (ptr, Num, Max) and logs byte diffs with prefix [GCoopN]. F9 = manual snapshot.
+
+## Memory probe run (2026-11-28), 16x16 puzzle 0763 — UPuzzleGrid live layout
+Note: v0.1 captured max*16 bytes per array, so diffs also show neighbouring heap buffers; int32
+arrays with Max 292 are 1168 (0x490) bytes apart, uint8 arrays with Max 288 are 288 apart.
+- +0x0B0, +0x0C8: TArray<uint8 EEdgeState>, Num 272 (=16*17) each -> one per edge orientation.
+  Border 1 placed: +0x0C8[212] 0->2. Border 2: +0x0B0[83] 0->2. (Which is H vs V: TBD.)
+- +0x080: TArray<int32> CellColors (256). Recolour: [147] 0->3; undo restored 0.
+- +0x098: TArray<int32> region/component id per cell (256). Same recolour: [147] 103->196.
+- +0x178, +0x190: TArray<int32> per edge (272), set to the move number when an edge is placed
+  (+0x190[212]=1, +0x178[83]=2). Pairs with +0x0B0/+0x0C8 respectively.
+- +0x1A8: int32 move counter (1->2->3).
+- +0x2F8: TArray, Num grows 1 per move, shrinks on undo -> undo stack.
+- +0x110 (256), +0x128/+0x140/+0x158 (272/272/289): unchanged by moves; probably puzzle definition
+  (givens / solution / vertices). 289 = 17*17 vertices.
+- Writing bytes alone won't redraw or recompute regions -> need the native move function.
+
+## Native move functions (Geri-Win64-Shipping.exe built 2026-09-30, image base 0x140000000)
+Found with a hardware write watchpoint on grid+0x1A8, then dumpbin /disasm. RVAs:
+- 0xDE06B0 SetEdgeState(grid, FEdgeCoordinate*, uint8 state, int32 -1): bails if grid+0x318 == 0 or
+  edge.Type == 0xFF or !edge.IsInBounds(grid+0x38). Writes arrays[type][X + Y*stride], bumps +0x1A8
+  move counter, writes +0x178/+0x190 move number, pushes undo entry (0x28 bytes) onto +0x328.
+- 0xDE0110 PlaceBorder(grid, edge): DEE8D0(grid,0,0) [begin undo group]; s = GetEdgeState;
+  if s in {0 Unknown, 3 NoBorder}: SetEdgeState(edge, 2, -1) then DEE400(grid, edge); tail-jmp DAC4B0(grid).
+- 0xDDABA0 EraseBorder-ish(grid, vertex?, edge): checks cell mask +0x68, SetEdgeState(edge, 0, -1),
+  then region/colour bookkeeping. Not yet understood.
+- 0xDB2A80 GetEdgeState(grid, edge) -> uint8 (0x66 if Type==0xFF, 0x65 if out of bounds).
+- FEdgeCoordinate (0x18): vtbl @0 = 0x37C7338 (slot 3 = IsInBounds 0xDBC680), X @8, Y @0xC, Type @0x10.
+- Edge arrays: type 0 -> TArray @+0xB0, stride int @+0xC4; type 1 -> @+0xC8, stride @+0xDC.
+- Caller: input handler 0xDB6964 (UPuzzleGridWidget method; widget+0x318 = PuzzleGrid). Before
+  PlaceBorder it sets grid+0x31E = 3 and widget+0x3CC = 4.
+- Watchpoint hits: place -> 0xDE0151 (inside PlaceBorder), erase -> 0xDDAC22 (inside 0xDDABA0).
+- Mod verifies 16 signature bytes at each RVA before calling (kSigs in dllmain.cpp).
+
+## Apply test (2026-11-28) — WORKS
+F6 -> PlaceBorder(grid, {vtbl, X=10, Y=8, Type=0}) on the game thread (run from the ProcessEvent
+post-callback). Signatures verified; a horizontal border appeared just right of and above centre;
+the game fired BPI_OnBorderPlaced itself (sound/visuals); in-game undo removed it.
+Type 0 = horizontal confirmed. Horizontal stride 16 (17 rows x 16), index = X + Y*16.
+Still needed: erase (state 0), NoBorder marks (state 3), cell colours, and networking.
+
+## Input pipeline (for logical input replay)
+- 0xDC71B8 (per-frame widget update): reads mouse pos, updates grid-space cursor floats at
+  widget+0x38C/+0x390 (via 0xDD1970 when moved), picks hovered element with 0xDAF0A0, then calls
+  0xDB6930 -> 0xDB6964 state machine with (widget, vertexCoord{vtbl 0x37C72F8}, element).
+- 0xDB6964 switches on widget+0x3CC (EMouseState, 7-entry jump table at 0xDB7950):
+  0 Idle, 1 ClickingCell, 2 ClickingEdge, 3 ClickingVertex, 4 DraggingAlongEdges,
+  5 DraggingAcrossEdges, 6 DrawingNotes (per enum order; to confirm).
+- Calls seen in it: 0xDE0110 PlaceBorder, 0xDE0E60 (cross-edge drag action?), 0xDDABA0 (erase),
+  0xDF59D0, 0xDC0190, 0xDE22D0, 0xDE14D0, 0xDA68E0, 0xDAA2E0, 0xDB2A10 (component id of a cell).
+- Coordinate vtables: 0x37C72F8 (vertex/cell coord, 0x10 bytes), 0x37C7318 (?), 0x37C7338 edge.
+- Plan: replay remote input in grid space (mouse down/move/up on element + mode) so the game's own
+  logic performs every action type; grid-space cursor also drives remote cursor display.
+
+## Logical input replay + capture (2026-11-29) — WORKS for all board actions
+- Press: 0xDC3DA0(gridWidget, bool pressed, int32 color, uint8 mode); release: 0xDC4260(gridWidget,
+  bool). Called by PuzzleUI left-mouse handlers 0xDC4970/0xDC4A90 with UI SelectedColor (+0x2D0)
+  and SelectedInputMode (+0x328). One input frame = 0xDC71A0(gridWidget).
+- Cursor: 0xDFA1E0 asks PlayerController::GetMousePosition (0x2A9F740) every frame and writes
+  grid-space cursor (+0x384/+0x388, +0x38C/+0x390, history at +0x374..). Grid units: cell c spans
+  c..c+1; widget+0x408 = cell under cursor (vtbl 0x37C72F8), +0x418 = nearest vertex (0x37C7318).
+- Inline hooks (hook.hpp, absolute-jump + trampoline): 0xDFA1E0 (15 bytes) supplies an override
+  cursor during replay; 0xDC3DA0 (17) and 0xDC4260 (19) capture local gestures.
+- Replay = override cursor, input frame, press, input frame per point, release -- all in one
+  game-thread step, so the local player's real mouse is untouched.
+- Verified (tools/test-roundtrip.ps1): Borders-mode tap toggles a border (place/unplace); Borders
+  and Hybrid drags along a line place borders; Merge drag across cells sets NoBorder (3) and the
+  region takes the gesture colour; Hybrid tap paints a cell. Captured gestures re-applied as remote
+  reproduce the board exactly, and remote applies are not re-captured (no echo).
+- Undo works in undo groups, not gestures (a merge drag = colour change + erasures). Sync UNDO as
+  its own action; both sides' stacks match because they performed the same gestures.
+- Drawings (2026-11-29) WORK: the brush (state 6 -> 0xDA68E0(widget,dl); erase state 7 ->
+  0xDAA2E0(widget)) reads the PIXEL cursor history +0x374..+0x388, not the grid cursor.
+  pixel = offset(+0x368/+0x36C) + grid * scale(+0x370) (1080 px widget: offset 110, scale 53.75).
+  The override now writes both. Press arg 2 is the BUTTON (1 left, 0 right): in Drawing mode
+  (mode 3) press calls 0xDCB2A0 (drawing undo snapshot), left -> draw, right -> erase.
+  Action text is now `G <mode> <color> <button> pts...`. Drawings render on the UI layer (use
+  `console "shot showui"`), stored on the grid widget (DrawingTexture +0x3A0, undo/redo stacks
+  +0x3A8/+0x3B8), so recording in grid units makes them resolution-independent.
+- Undo/redo: UI BP_Undo/BP_Redo (exec thunks 0xE09E80/0xE09A40 -> 0xD92920/0xD92140) forward to
+  grid Undo 0xDF3FF0 / Redo 0xDD0C10 = one time-ordered history over board moves AND strokes
+  (undo in Hybrid mode undid a stroke). Both hooked (16 bytes) for capture; Restart 0xD92220 and
+  ClearNotes 0xD8FE80 captured via BPI_OnRestart / BPI_ClearNotesSFX events.
+- tools/test-drawing.ps1: strokes + right-drag erase + local undo/redo captured (5 actions),
+  re-applied as remote: S1 vs S2 0.003% board pixels differ (identical); no echo. imgdiff
+  false positives come from tooltips under the real mouse (e.g. "Use Auto Palette").
+- Restart NOT yet tested (would wipe progress on 0763; test on an unstarted puzzle).
+- PowerShell gotcha: `powershell -File x.ps1 -Arr "a","b"` passes "a,b" as one string.
+
+## Session protocol (2026-11-29) — core WORKS over local TCP
+- Shared undo: one history per puzzle; undo removes the latest action by anyone (user agreed).
+- Grid +0x300 = shared undo-history depth. Deltas: stroke +1, erase +1, merge drag +4, Clear Notes
+  +1, Restart +1 (restart is undoable), undo -1, redo +1. Captured actions carry depth_after.
+- Host orders everything (session.cpp). Clients apply locally first, SUBMIT, and on a remote ORDER
+  ahead of their pending actions: undo/redo each pending action's delta (newest first), apply the
+  remote one, re-apply theirs (re-measuring deltas). Clients send HASH (FNV-1a of edges + cell
+  colours) after each confirmed seq; host replies DESYNC on mismatch. Protocol text in session.hpp.
+- Transports (net.hpp): local TCP (net_tcp.cpp) for dev; Steam next.
+- Bridge: `net host-dev [port]`, `net join-dev [port]`, `net leave`, `net status`.
+- tools/fakepeer.ps1 = scriptable fake player (host or client) over TCP; scripts in tools/tests:
+  t1 host ordering (fake client SUBMIT applied + game's local action broadcast) PASS;
+  t2 rollback with commuting merges PASS (rollbacks=1); t3 rollback with NON-commuting pair (border
+  tap vs merge across it): game ends in host order (edge=3), no-rollback order would give edge=2
+  PASS; t4 wrong HASH -> host DESYNC PASS.
+- Not yet: automatic resync after DESYNC (detect only), Steam transport/lobbies/invites,
+  follow-host puzzle entry, initial board sync (host's board -> clients' saves), cursors.
+- PowerShell gotcha: $pid is a read-only automatic variable.
+
+## Steam layer (2026-11-29) — single-PC checks pass; two-PC test pending
+- steam.cpp: flat API (SDK v1.51) from the game's steam_api64.dll via GetProcAddress;
+  binary-compatible CCallbackBase (no virtual dtor) for call results (LobbyCreated_t 513,
+  LobbyEnter_t 504) and the GameLobbyJoinRequested_t (333) invite callback. We call
+  SteamAPI_RunCallbacks ourselves from the throttled net tick (every 10 ms); it works.
+- Lobby: friends-only, 4 members, data gcoop=1, host=<persona>. Owner = session host.
+  Transport: ISteamNetworkingMessages channel 0, reliable|auto-restart, one line per message;
+  host AcceptSessionWithUser for lobby members (clients implicitly accept by sending HELLO).
+- Joining: accepting a Steam invite (game running) -> callback -> JoinLobby -> session.join;
+  game not running -> Steam launches with +connect_lobby <id>, joined 5 s after start.
+- Bridge: `net host`, `net invite`, `net join <lobby>`, `net leave`, `net status`.
+- Verified alone: Steam loads (our persona), lobby created (state owner, 1 member), session
+  hosts over it, invite overlay opens, leave cleans up. Two-PC message exchange: needs the mate.
+- tools/package.ps1 -> dist/GlimmithCoop-<ver>.zip (dwmapi.dll + ue4ss with consoles off + mod).
+
+## First two-PC test (2026-11-29, host + guest, Steam)
+- Steam invite -> auto-join worked once the guest installed into Geri\Binaries\Win64.
+- 100 moves; in sync (incl. a co-op solve of 0049) until the host switched puzzles; mismatches
+  after that were from different puzzles (no follow-host yet), not a sync bug.
+- Feedback: changes appear only on release; no cursors; host must pull everyone into its puzzle.
+
+## Follow the host (2026-11-29) — WORKS (tests t5, t6)
+- Entering a puzzle does NOT reload its save record: grids load once at map load and stay live.
+- Save record (TMap walk, game.hpp for_each_save_entry): cells = live colours, components = live
+  regions, EdgeStates = H edges then V edges. Save on exit goes through 0xDDCB80 (TMap Add 0xD7D670).
+- Writing the 4 live arrays (H, V, colours, regions) + calling refresh 0xDAC4B0(grid) reproduces a
+  board exactly; later moves behave identically (A/B experiment). Refresh fires BPI_OnRestart ->
+  load runs with g_applying_remote so it isn't captured.
+- Protocol 2: ENTER <epoch> <seq> <puzzle> <base64 snapshot>, EXIT <epoch>, SYNC. Host epoch++ on
+  each local enter; guests close/open/load, buffer ORDERs meanwhile; ORDER/SUBMIT of other epochs
+  dropped. Undo floor = depth at sync (undo_detour skips at floor; same on every machine).
+- Open puzzle tracked from BPI_OnEnter/BPI_OnExit (g_open_cube), not PuzzleUIWidget.
+- Gaps: guest opening a puzzle locked on their save (click does nothing -> gives up after 30 s);
+  puzzle paths with spaces would break ENTER parsing.
+- Build 0.6-follow-host packaged; download page https://claude.ai/artifact/LRAqBbX4Awxq1y6MYctari
+
+## Pause-menu buttons (2026-11-29, build 0.7-menu)
+- WBP_EscapeMenu_C: ResumeButton -> ScaleBox_0 -> SizeBox_2 -> VerticalBox_99 (4 SizeBoxes:
+  Resume, Settings, Main Menu, Quit). Created once by the camera; BP_EscapeMenuOpened fires on open.
+- We create 3 WBP_MenuButton_C (class taken from ResumeButton) via WidgetBlueprintLibrary.Create
+  and AddChildToVerticalBox (slot centred). Clicks: ProcessEvent of the button's
+  BndEvt__WBP_MenuButton_Button_109_..._OnButtonClickedEvent with context == our widget.
+- Labels: NEVER construct/destroy FText ourselves (UE4SS FText + destructor -> heap corruption
+  0xc0000374, game died silently). Make it with KismetTextLibrary.Conv_StringToText, copy bitwise
+  into SetText params and into the button's Label (PreConstruct rebuilds text from Label).
+- Visibility: Host when not in co-op; Invite + "End co-op" for host; "Leave co-op" for guests;
+  refreshed on lobby ready/fail and whenever session state changes (net tick).
+- Host co-op opens the Steam invite dialog once the lobby is ready.
+- Verified via bridge (`menu inject|show|click|hide`): labels, layout screenshot, host/invite/leave.
+  Not yet verified with real Esc + mouse. Cosmetic: our buttons are a bit larger than the game's
+  (they lack the ScaleBox/SizeBox wrappers).
+
+## Cursors + live trails (2026-11-29) — IN PROGRESS, not working yet
+- Protocol: CUR <epoch> <P gx gy pressed | M x y z | N> (C->H), CURS <pid> <epoch> ... (relay);
+  session stores remote cursors + trails (session.cpp store_cursor/expire_cursors). Relay verified:
+  host's own cursor reached the fake client (test t7).
+- Drawing: hud.hpp (ParamCall + HudPainter: AHUD DrawLine/DrawRect/DrawText), called from the
+  ProcessEvent post-callback on ReceiveDrawHUD (dllmain draw_overlay). HUD exists (native AHUD,
+  bShowHUD bit set at +0x228). Grid->screen via local-mouse calibration, fallback = widget
+  scaled to viewport height, centred.
+- PROBLEM: t7 screenshot shows NO remote cursor/trail. Next to check: does the ProcessEvent hook
+  ever see ReceiveDrawHUD (log a counter); are UMG widgets covering the HUD layer; is
+  draw_overlay returning early (cursors empty / shared_board false / epoch mismatch).
+- Map cursors written (GetHitResultUnderCursorByChannel / ProjectWorldLocationToScreen), untested.
+
+## Test bridge (v0.4) — internal test loop, no clicking needed
+`tools/gcoop.ps1 <command>` talks to the mod over \\.\pipe\GlimmithCoopTest; commands run on the
+game thread. Old Lua probe disabled (enabled.txt removed). Save backup taken before testing:
+`save-backups/2026-11-28_before-bridge-tests` (copy of %LOCALAPPDATA%\Geri\Saved\SaveGames).
+- `tools/run-game.ps1` deploys, launches via steam://rungameid/4160210, waits for the bridge,
+  presses Play + slot button (MainMenu.LoadGame alone only loads data), waits for puzzle cubes.
+  `run-game.ps1 -Quit` exits via KismetSystemLibrary.QuitGame (needed before rebuilding: DLL lock).
+- Commands: ping, state (full board JSON), edge, place, call <obj> <Fn> [typed args], console
+  (via KismetSystemLibrary.ExecuteConsoleCommand; `console shot` -> %LOCALAPPDATA%\Geri\Saved\
+  Screenshots\WindowsNoEditor\*.png, 3D view only, no UI), props, find, puzzles, enter, events,
+  peek, snapshot/diff, watch/hits, help.
+- Object refs: ClassName (FindFirstOf, exact class) | /Path.Object | 0xaddr. FindAllOf/FindFirstOf
+  miss BP subclasses -> use ForEachUObject + IsA (all_instances_of).
+- `enter <path>`: holds GeriMapCamera.FocusedObject (+DownClickObject) on the cube for ~1 s and
+  calls GeriPlayerController.SimulateLeftMouseDown/Up 100/300 ms in. Works.
+- Undo: `call PuzzleUIWidget BP_Undo`. Verified place -> BPI_OnBorderPlaced, undo -> BPI_OnUndo.
+- Lesson: the game-thread pump runs inside the ProcessEvent hook; anything it calls re-enters the
+  hook. Guarded with m_pumping (a recursion stack-overflowed the game once, 2026-11-28 23:27).
+
+## Cursors + live trails — DONE (2026-11-29, build 0.8-cursors)
+- Puzzle entry: native cube Enter 0xDB6040(cube) (signature-checked). Returns early if byte
+  cube+0x4F8 == 0 (not unlocked); follow-host sets it to 1 first (untested on a locked puzzle).
+  Bridge `enter` and api.open_puzzle use it; the simulated click is only the fallback.
+- AHUD::ReceiveDrawHUD never fires in this game. Puzzle overlay = grid widget OnPaint (set
+  bHasScriptImplementedPaint) + WidgetBlueprintLibrary.DrawLine / DrawTextFormatted in widget-local
+  px (offset + grid*scale). Map overlay = our own bare UUserWidget (CLASS_Abstract flag lifted for
+  WidgetBlueprintLibrary.Create), AddToViewport z50, HitTestInvisible; cursors projected with
+  WidgetLayoutLibrary.ProjectWorldLocationToWidgetPosition.
+- Labels: DrawTextFormatted with font UI_ReadableFonts (distance-field fonts draw nothing; plain
+  DrawText draws nothing either). FText from Conv_StringToText, cached per name, never freed.
+- Map hit trace: channel 0 (Visibility) never hits the map; channel 1 (Camera) does.
+- Line thickness renders at about half the value given; defaults trail 8, cursor 8, font 24 (map +6).
+  Bridge `overlay-style` tunes them live.
+- Tests: tools/tests/run-t7.ps1 (puzzle trail + label, screenshot), run-t8.ps1 (map cursor), shot.ps1.
