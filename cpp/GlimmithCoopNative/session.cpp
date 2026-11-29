@@ -43,6 +43,18 @@ namespace session
         if (m_game.log) m_game.log(msg);
     }
 
+    void Session::notice(const std::string& msg)
+    {
+        note(msg);
+        if (m_game.notice) m_game.notice(msg);
+    }
+
+    void Session::end(const std::string& why)
+    {
+        notice(why);
+        m_ending = true; // tick() hands over to the mod once this message is handled
+    }
+
     void Session::host(std::unique_ptr<net::Transport> t)
     {
         leave();
@@ -53,6 +65,10 @@ namespace session
         m_players = {{0, sanitize_name(m_name)}};
         m_hash_at.clear();
         m_stats = {};
+        m_done.clear();
+        m_done_raw.clear();
+        m_done_sent = false;
+        send_my_done();
         m_host_puzzle = m_game.current_puzzle();
         if (!m_host_puzzle.empty()) m_game.set_undo_floor(true);
         note("hosting: " + m_transport->describe());
@@ -72,7 +88,13 @@ namespace session
         m_hash_sent_seq = 0;
         m_depth_mark = 0;
         m_stats = {};
-        m_transport->send(0, "HELLO " + std::to_string(kProtocol) + " " + sanitize_name(m_name));
+        m_done.clear();
+        m_done_raw.clear();
+        m_done_sent = false;
+        m_host_version.clear();
+        m_ending = false;
+        m_hello_sent = m_game.now_ms();
+        m_transport->send(0, "HELLO " + std::to_string(kProtocol) + " " + sanitize_name(m_name) + " " + kModVersion);
         note("joining: " + m_transport->describe());
     }
 
@@ -84,6 +106,8 @@ namespace session
         m_transport.reset();
         m_players.clear();
         m_cursors.clear();
+        m_done.clear();
+        m_done_raw.clear();
         m_pending.clear();
         m_buffer.clear();
         m_follow = Follow::Idle;
@@ -246,7 +270,8 @@ namespace session
         if (now - m_opening_since > kOpenGiveUpMs)
         {
             m_follow = Follow::Idle;
-            note("could not open " + m_target_puzzle + " (is it locked on this save?)");
+            note("could not open " + m_target_puzzle);
+            notice("Couldn't open the host's puzzle. The host can leave and re-open it to try again.");
             return;
         }
         if (now - m_last_open_attempt < kOpenRetryMs) return;
@@ -259,6 +284,7 @@ namespace session
         else if (!m_game.open_puzzle(m_target_puzzle))
         {
             note("puzzle not found on this map: " + m_target_puzzle);
+            notice("The host's puzzle isn't on your map (different game version?).");
             m_follow = Follow::Idle;
         }
     }
@@ -268,6 +294,7 @@ namespace session
         if (!m_game.load_snapshot(m_target_snapshot))
         {
             note("could not load the host's board for " + m_target_puzzle + " (grid size differs?)");
+            notice("Couldn't load the host's board (different game version?).");
             m_follow = Follow::Idle;
             return;
         }
@@ -375,29 +402,48 @@ namespace session
             if (cmd == "HELLO")
             {
                 int proto = 0;
-                std::string name;
-                in >> proto >> name;
+                std::string name, version;
+                in >> proto >> name >> version; // protocol 2 (0.8) sends no version
+                const std::string who = sanitize_name(name);
                 if (proto != kProtocol)
                 {
-                    m_transport->send(peer, "BYE protocol mismatch (host " + std::to_string(kProtocol) + ")");
+                    m_transport->send(peer, "BYE version " + std::to_string(kProtocol) + " " + kModVersion);
                     note("rejected peer " + std::to_string(peer) + ": protocol " + std::to_string(proto));
+                    notice(who + " couldn't join: they have " +
+                           (version.empty() ? std::string("an older GlimmithCoop") : "GlimmithCoop " + version) + " and you have " +
+                           kModVersion + ". You both need the same version.");
                     return;
                 }
                 if (m_players.size() >= 4)
                 {
                     m_transport->send(peer, "BYE session full");
+                    notice(who + " couldn't join: the session is full.");
                     return;
                 }
-                m_players[peer] = sanitize_name(name);
+                m_players[peer] = who;
                 m_transport->send(peer, "WELCOME " + std::to_string(peer) + " " + m_players[0] + " " + std::to_string(m_epoch) +
-                                            " " + std::to_string(m_seq));
+                                            " " + std::to_string(m_seq) + " " + kModVersion);
                 send_players();
                 host_send_enter(peer);
-                note("player " + std::to_string(peer) + " joined: " + m_players[peer]);
+                for (const auto& [id, list] : m_done_raw) m_transport->send(peer, "DONES " + std::to_string(id) + " " + list);
+                note("player " + std::to_string(peer) + " joined: " + who + " (" + version + ")");
+                if (version != kModVersion)
+                    notice(who + " joined with GlimmithCoop " + version + " (you have " + kModVersion + "). Update both if anything acts up.");
+                else
+                    notice(who + " joined.");
             }
             else if (cmd == "SYNC")
             {
                 host_send_enter(peer);
+            }
+            else if (cmd == "DONE")
+            {
+                const std::string list = rest();
+                if (!m_players.count(peer)) return;
+                store_done(peer, list);
+                m_done_raw[peer] = list;
+                for (const auto& [id, name] : m_players)
+                    if (id != 0 && id != peer) m_transport->send(id, "DONES " + std::to_string(peer) + " " + list);
             }
             else if (cmd == "CUR")
             {
@@ -438,9 +484,15 @@ namespace session
             }
             else if (cmd == "BYE")
             {
-                m_players.erase(peer);
+                auto it = m_players.find(peer);
+                if (it == m_players.end()) return;
+                const std::string who = it->second;
+                m_players.erase(it);
+                m_done.erase(peer);
+                m_done_raw.erase(peer);
                 send_players();
                 note("player " + std::to_string(peer) + " left");
+                notice(who + " left.");
             }
             return;
         }
@@ -450,10 +502,17 @@ namespace session
         {
             std::string host_name;
             int epoch = 0, seq = 0;
-            in >> m_my_id >> host_name >> epoch >> seq;
+            in >> m_my_id >> host_name >> epoch >> seq >> m_host_version;
             m_epoch = epoch;
             m_seq = seq;
-            note("welcomed as player " + std::to_string(m_my_id) + " by " + host_name);
+            m_hello_sent = 0;
+            send_my_done();
+            note("welcomed as player " + std::to_string(m_my_id) + " by " + host_name + " (" + m_host_version + ")");
+            if (m_host_version != kModVersion)
+                notice("Joined " + host_name + ", who has GlimmithCoop " + m_host_version + " (you have " + kModVersion +
+                       "). Update both if anything acts up.");
+            else
+                notice("Joined " + host_name + "'s co-op.");
         }
         else if (cmd == "PLAYERS")
         {
@@ -512,6 +571,12 @@ namespace session
             else if (m_follow == Follow::Synced) client_on_order(seq, pid, cseq, a);
             // Idle (wandered off): ignore; SYNC on return brings a fresh snapshot.
         }
+        else if (cmd == "DONES")
+        {
+            int pid = 0;
+            in >> pid;
+            if (pid != m_my_id) store_done(pid, rest());
+        }
         else if (cmd == "CURS")
         {
             int pid = 0, epoch = 0;
@@ -526,6 +591,23 @@ namespace session
         else if (cmd == "BYE")
         {
             note("host closed the session: " + line);
+            std::string why;
+            in >> why;
+            if (why == "version")
+            {
+                int proto = 0;
+                std::string version;
+                in >> proto >> version;
+                end("Can't join: the host has GlimmithCoop " + version + " and you have " + kModVersion +
+                    ". You both need the same version.");
+            }
+            else if (why == "protocol") // "BYE protocol mismatch (host 2)" from 0.8 and older
+                end(std::string("Can't join: the host has an older GlimmithCoop (0.8 or earlier) and you have ") + kModVersion +
+                    ". You both need the same version.");
+            else if (why == "session")
+                end("Can't join: the session is full.");
+            else
+                end("The host ended co-op.");
         }
     }
 
@@ -569,13 +651,22 @@ namespace session
             case net::Event::Kind::Disconnected:
                 if (m_transport->is_host())
                 {
-                    m_players.erase(e.peer);
-                    send_players();
+                    auto it = m_players.find(e.peer);
                     note("peer " + std::to_string(e.peer) + " disconnected");
+                    if (it != m_players.end())
+                    {
+                        const std::string who = it->second;
+                        m_players.erase(it);
+                        m_done.erase(e.peer);
+                        m_done_raw.erase(e.peer);
+                        send_players();
+                        notice(who + " disconnected.");
+                    }
                 }
                 else
                 {
                     note("disconnected from host");
+                    if (!m_ending) end("Lost the connection to the host.");
                 }
                 break;
             case net::Event::Kind::Line:
@@ -583,6 +674,22 @@ namespace session
                 break;
             }
             if (!m_transport) return;
+            if (m_ending) break;
+        }
+        if (m_ending)
+        {
+            // Hand over to the mod (it leaves the session and the Steam lobby).
+            m_ending = false;
+            if (m_game.ended) m_game.ended();
+            if (!m_transport) return;
+        }
+
+        // A host that never answers HELLO is most likely on a build too old to say why.
+        if (!m_transport->is_host() && m_my_id < 0 && m_hello_sent && m_game.now_ms() - m_hello_sent > 15000)
+        {
+            m_hello_sent = 0;
+            notice(std::string("No answer from the host yet. Check you both have the same GlimmithCoop version (you have ") +
+                   kModVersion + ").");
         }
 
         // 3. Follow the host.
@@ -637,5 +744,46 @@ namespace session
             s += "\"" + json_escape(m_log[i]) + "\"";
         }
         return s + "]}";
+    }
+} // namespace session
+
+namespace session
+{
+    // ---------------- completion badges ----------------
+
+    void Session::store_done(int pid, const std::string& list)
+    {
+        auto& s = m_done[pid];
+        s.clear();
+        std::istringstream items(list);
+        std::string item;
+        while (std::getline(items, item, ','))
+            if (!item.empty() && item != "-") s.insert(item);
+    }
+
+    void Session::send_my_done()
+    {
+        if (!m_transport) return;
+        const std::string list = m_my_done.empty() ? "-" : m_my_done;
+        if (m_transport->is_host())
+        {
+            store_done(0, m_my_done);
+            m_done_raw[0] = list;
+            broadcast("DONES 0 " + list);
+        }
+        else
+        {
+            if (m_my_id < 0) return; // after WELCOME
+            store_done(m_my_id, m_my_done);
+            m_transport->send(0, "DONE " + list);
+        }
+        m_done_sent = true;
+    }
+
+    void Session::set_my_done(const std::string& list)
+    {
+        if (list == m_my_done && m_done_sent) return;
+        m_my_done = list;
+        send_my_done();
     }
 } // namespace session

@@ -22,6 +22,9 @@ To uninstall, run the Setup exe with `/Uninstall`, or delete `dwmapi.dll` and th
 - **Join:** accept the host's Steam invite. If the game is closed, Steam starts it and it joins on its own.
 - When the host opens a puzzle, everyone is taken into it with the host's board. Borders, merges, paint, notes, erasing, undo, redo, restart and clear notes stay in step for everyone. Undo is shared: it removes the latest action by anyone.
 - You see everyone's cursor with their name, on the puzzle and on the map. While someone drags, a live trail follows their stroke.
+- On the map, small squares in each player's colour sit above the puzzles they've solved. Inside a puzzle, a "Solved by" line names them.
+- If the host opens a puzzle you haven't unlocked yet, you're taken in anyway. Afterwards it's locked again on your save, unless you solved it together.
+- Everyone needs the same GlimmithCoop version. If versions differ, a message at the top of the screen says so. Joins, leaves and other co-op events show there too.
 
 ## How it works
 

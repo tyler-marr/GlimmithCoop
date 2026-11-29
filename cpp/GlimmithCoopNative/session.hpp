@@ -14,8 +14,9 @@
 // the synced depth on every machine.
 //
 // Protocol (one text line per message):
-//   C->H  HELLO <proto> <name>
-//   H->C  WELCOME <your_id> <host_name> <epoch> <seq>
+//   C->H  HELLO <proto> <name> <mod_version>
+//   H->C  WELCOME <your_id> <host_name> <epoch> <seq> <mod_version>
+//   H->C  BYE version <host_proto> <host_mod_version>   (protocol differs: the join is refused)
 //   H->*  PLAYERS <id>:<name>,...
 //   H->*  ENTER <epoch> <seq> <puzzle_path> <snapshot_base64>
 //   H->*  EXIT <epoch>
@@ -28,6 +29,8 @@
 //   H->*  CURS <player_id> <epoch> <cursor>   (relayed to everyone else; host sends its own too)
 //         <cursor> = P <gx> <gy> <pressed> (grid units, in the epoch's puzzle)
 //                  | M <wx> <wy> <wz>       (world position on the map) | N (none)
+//   C->H  DONE <list>                 (the sender's solved puzzles: comma-separated file stems, e.g. 0763,0129b)
+//   H->*  DONES <player_id> <list>    (relayed; the host sends its own and, to a newcomer, everyone's)
 //   *     BYE
 
 #include <cstdint>
@@ -35,6 +38,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -43,7 +47,10 @@
 
 namespace session
 {
-    constexpr int kProtocol = 2;
+    // Protocol 3 (0.9): mod versions in HELLO/WELCOME, "BYE version" refusal. Builds 0.8 and
+    // older speak protocol 2 and answer a mismatch with "BYE protocol mismatch (host 2)".
+    constexpr int kProtocol = 3;
+    constexpr const char* kModVersion = "0.9";
 
     // What the session needs from the game. All calls happen on the game thread.
     struct GameApi
@@ -61,6 +68,8 @@ namespace session
         std::function<void(bool)> set_undo_floor;                // true: floor at current depth; false: none
         std::function<uint64_t()> now_ms;
         std::function<void(const std::string&)> log;
+        std::function<void(const std::string&)> notice;          // shown to the player on screen
+        std::function<void()> ended;                              // the other side ended the session: leave it
     };
 
     class Session
@@ -106,6 +115,12 @@ namespace session
         // True when our board is the shared one (host in its puzzle, or a synced client).
         bool shared_board() const;
 
+        // ---- completion badges ----
+        // Our solved puzzles (comma-separated stems, sorted). Call whenever; sends only changes.
+        void set_my_done(const std::string& list);
+        // Solved puzzle stems per player id (ours included once we have an id).
+        const std::map<int, std::set<std::string>>& done() const { return m_done; }
+
         struct Stats
         {
             int rollbacks{0};
@@ -139,6 +154,8 @@ namespace session
         void broadcast(const std::string& line);
         void send_players();
         void note(const std::string& msg);
+        void notice(const std::string& msg); // note + on screen
+        void end(const std::string& why);    // notice, then ask the mod to leave (after this tick)
         void store_cursor(int pid, int epoch, const std::string& payload);
 
         GameApi m_game;
@@ -167,8 +184,18 @@ namespace session
         std::vector<Buffered> m_buffer;        // ORDERs received while opening
         uint64_t m_last_open_attempt{0};
         uint64_t m_opening_since{0};
+        uint64_t m_hello_sent{0};              // until WELCOME; 0 once welcomed or warned
+        std::string m_host_version;
+        bool m_ending{false};
 
         std::map<int, RemoteCursor> m_cursors; // other players' cursors (by player id)
+
+        void send_my_done();
+        void store_done(int pid, const std::string& list);
+        std::string m_my_done;                 // last list from the mod
+        bool m_done_sent{false};               // m_my_done went out in this session
+        std::map<int, std::set<std::string>> m_done;
+        std::map<int, std::string> m_done_raw; // host: lists as received, for newcomers
 
         Stats m_stats;
         std::deque<std::string> m_log;

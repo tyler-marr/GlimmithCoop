@@ -187,7 +187,8 @@ namespace game
 
     // Opens a puzzle directly. force_unlock sets the cube's unlocked byte first (for a guest who
     // hasn't unlocked the host's puzzle yet). Returns false if natives are unavailable.
-    inline bool enter_cube(void* cube, bool force_unlock)
+    // *forced is set when the byte was changed (the mod locks it again on exit unless solved).
+    inline bool enter_cube(void* cube, bool force_unlock, bool* forced = nullptr)
     {
         if (!g_ok || !cube) return false;
         auto* unlocked = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(cube) + kCubeUnlocked);
@@ -195,6 +196,7 @@ namespace game
         {
             if (!force_unlock) return false;
             *unlocked = 1;
+            if (forced) *forced = true;
         }
         reinterpret_cast<void(__fastcall*)(void*)>(g_base + kRvaCubeEnter)(cube);
         return true;

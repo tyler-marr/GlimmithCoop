@@ -1,0 +1,4 @@
+# Test 9c: the game joins an old (0.8) host, which refuses it the way 0.8 does.
+expect ^HELLO 3 \S+ 0\.9$ 8000
+send BYE protocol mismatch (host 2)
+wait 2000

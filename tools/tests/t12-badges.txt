@@ -1,0 +1,7 @@
+# Test 12: completion badges. The guest reports its solved puzzles; the host (the game) must
+# relay its own list back as DONES 0, and keep the guest connected while the screenshot is taken.
+expect ^DONES 0 \S+ 6000
+send DONE GUESTLIST
+wait 9000
+send BYE
+wait 500

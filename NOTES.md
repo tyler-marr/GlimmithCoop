@@ -265,3 +265,48 @@ game thread. Old Lua probe disabled (enabled.txt removed). Save backup taken bef
 - Line thickness renders at about half the value given; defaults trail 8, cursor 8, font 24 (map +6).
   Bridge `overlay-style` tunes them live.
 - Tests: tools/tests/run-t7.ps1 (puzzle trail + label, screenshot), run-t8.ps1 (map cursor), shot.ps1.
+
+## Build 0.9 (2026-11-29): version check, locked puzzles, late join, completion badges, menu polish
+- **Protocol 3.** HELLO and WELCOME carry the mod version (`session::kModVersion`, also the
+  UE4SS ModVersion and `ping`). If the protocol differs, the host answers `BYE version <proto> <ver>`
+  and both sides see why. A 0.8 host answers `BYE protocol mismatch (host 2)`, and a 0.9 guest
+  recognises that too. If only the version string differs, the join is allowed with a warning.
+  When a host never answers HELLO, the guest gets a notice after 15 s. A guest that gets BYE or
+  loses the host now leaves the session and the Steam lobby. Before, it stayed in a dead session.
+- **On-screen notices.** These are drawn by the map overlay widget for 9 s, at most 3 at a time:
+  joined/left, version problems, the host ended co-op, and couldn't open the host's puzzle.
+  `FPaintContext` holds `const FGeometry&` (a pointer) as its first member, and FGeometry starts with
+  its local size. The bridge command `notice ["text"]` adds a notice or lists the current ones.
+- **Overlay widget GC bug (fixed).** Nothing the GC sees referenced the overlay UUserWidget: the
+  viewport holds only its Slate side. It was collected after about a minute, which left a dangling
+  pointer and nothing painted. Fixed with `SetRootSet()`; the old widget is un-rooted and removed
+  when the world changes. Map cursors only looked fine before because the tests were short.
+- **Locked puzzles.** `enter_cube(cube, true, &forced)` reports when it had to set the unlocked
+  byte (+0x4F8). The mod locks the puzzle again on BPI_OnExit unless the guest's save now marks it
+  solved, so co-op never changes which puzzles a save can reach. A locked, never-opened puzzle has no
+  save record until it's opened. Test t10 (0503 in Zone2/7-1SPR, locked on SaveFile1): forced open →
+  synced → EXIT closes → relocked. PASS.
+- **Late join.** t11: the host is in 0763 with seq 1, then a guest joins and gets WELCOME at seq 1
+  plus ENTER with the current board; its own move is ordered as seq 2, with no desyncs. PASS.
+- **Completion badges.** `DONE <stems>` / `DONES <pid> <stems>`. Stems are puzzle file names
+  without `.puz`, and every 2 s the mod rebuilds the list from the save records' solved byte
+  (+0x14). The host relays the lists and sends all of them to a newcomer.
+  - Map: one square per player in their colour, 58 px above each solved cube. Positions come from
+    K2_GetActorLocation, cached per world (1232 cubes); drawing takes about 0.8–1.2 ms a frame with
+    ~600 solved spots.
+  - In a puzzle: "Solved by: …" on a dark bar above the grid. Plain text on the parchment came out
+    washed out, even in dark ink.
+  - Badges and cursors are hidden while the pause menu is in the viewport.
+  - Tuning: `overlay-style lift=px badge=px`. Test t12 PASS.
+- **Pause-menu buttons now match the game's.** Each game button sits in SizeBox
+  (HeightOverride 100) → ScaleBox (Stretch=UserSpecified, scale 0.9) → WBP_MenuButton, and the button
+  has a render translation of +50 px. Ours get the same wrapper, built with StaticConstructObject
+  (outer = the menu's WidgetTree), with the settings copied through their setters (`copy_via_setter`,
+  `copy_slot`). The "plain font" was a false alarm: it's the same font, and "Host co-op" simply has
+  no u. Opening the menu without a key press: `call WBP_EscapeMenu_C AddToViewport 10`, then
+  `BP_EscapeMenuOpened`. Clicks are still only tested through ProcessEvent, not a real mouse.
+- **Screenshots without stealing focus:** `tools/gameshot.ps1` uses the game's own `shot showui`
+  (written under %LOCALAPPDATA%\Geri\Saved\Screenshots). `shot.ps1` brings the window to the front,
+  so use it only when nobody is using the PC (run-t8 still does, because it parks the mouse).
+- New bridge commands: `getprop <obj> <props...>` (raw values), `notice`. The `puzzles` listing is
+  still capped at 60 per filter.

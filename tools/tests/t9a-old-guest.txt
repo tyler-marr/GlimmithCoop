@@ -1,0 +1,3 @@
+# Test 9a: an old (protocol 2) guest is refused with the host's version.
+expect ^BYE version 3 \S+ 4000
+wait 500

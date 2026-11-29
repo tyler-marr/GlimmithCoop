@@ -9,7 +9,7 @@ if (-not $s.in_puzzle) { & $g enter $Puzzle -Raw | Out-Null; Start-Sleep 2 }
 & $g net host-dev 27720 -Raw | Out-Null
 $job = Start-Job { param($t) powershell -ExecutionPolicy Bypass -File "$t\fakepeer.ps1" -Mode client -Port 27720 -Script "$t\tests\t7-cursors.txt" -Name Guest } -ArgumentList $tools
 Start-Sleep -Milliseconds 2700
-powershell -ExecutionPolicy Bypass -File "$tools\shot.ps1" $Out
+powershell -ExecutionPolicy Bypass -File "$tools\gameshot.ps1" $Out
 & $g overlay-debug -Raw
 Wait-Job $job -Timeout 30 | Out-Null
 Receive-Job $job | Select-Object -Last 1

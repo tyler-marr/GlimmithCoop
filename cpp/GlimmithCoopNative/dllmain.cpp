@@ -307,11 +307,74 @@ namespace
         return ret ? *reinterpret_cast<UObject**>(buf + ret->GetOffset_ForInternal()) : nullptr;
     }
 
+    FProperty* find_prop(UObject* obj, const CharType* name)
+    {
+        if (!obj) return nullptr;
+        for (FProperty* p : TFieldRange<FProperty>(obj->GetClassPrivate(), EFieldIterationFlags::IncludeSuper))
+            if (p->GetName() == name) return p;
+        return nullptr;
+    }
+
+    bool bool_prop(UObject* obj, const CharType* name)
+    {
+        FProperty* p = find_prop(obj, name);
+        return p && p->IsA<FBoolProperty>() && static_cast<FBoolProperty*>(p)->GetPropertyValueInContainer(obj);
+    }
+
+    // dst->setter(src.prop): copies a plain-data property through the destination's one-argument
+    // setter (so the widget updates its Slate side too). Skips if the sizes differ.
+    void copy_via_setter(UObject* src, const CharType* prop, UObject* dst, const CharType* setter)
+    {
+        FProperty* p = find_prop(src, prop);
+        auto* fn = dst ? dst->GetFunctionByNameInChain(setter) : nullptr;
+        if (!p || !fn) return;
+        FProperty* arg = nullptr;
+        for (FProperty* f : TFieldRange<FProperty>(fn, EFieldIterationFlags::None))
+            if (f->HasAnyPropertyFlags(CPF_Parm)) { arg = f; break; }
+        if (!arg || arg->GetSize() != p->GetSize()) return;
+        std::vector<uint64_t> storage(static_cast<size_t>(fn->GetParmsSize()) / 8 + 2, 0);
+        auto* buf = reinterpret_cast<uint8_t*>(storage.data());
+        std::memcpy(buf + arg->GetOffset_ForInternal(), reinterpret_cast<uint8_t*>(src) + p->GetOffset_ForInternal(), p->GetSize());
+        dst->ProcessEvent(fn, buf);
+    }
+
+    // Copies padding, size and alignment from one panel slot to another (same kind of slot).
+    void copy_slot(UObject* from, UObject* to)
+    {
+        if (!from || !to) return;
+        copy_via_setter(from, STR("Padding"), to, STR("SetPadding"));
+        copy_via_setter(from, STR("Size"), to, STR("SetSize"));
+        copy_via_setter(from, STR("HorizontalAlignment"), to, STR("SetHorizontalAlignment"));
+        copy_via_setter(from, STR("VerticalAlignment"), to, STR("SetVerticalAlignment"));
+    }
+
     UObject* find_cube_by_path(const std::string& path)
     {
         for (auto* c : all_instances_of(STR("/Script/Geri.PuzzleCube")))
             if (puzzle_path(c) == path) return c;
         return nullptr;
+    }
+
+    // The puzzle's record in the active save (keyed by puzzle path), or 0 if it has none yet.
+    uintptr_t save_record(const std::string& path)
+    {
+        auto* pm = UObjectGlobals::FindFirstOf(STR("PuzzleManager"));
+        if (!pm) return 0;
+        const auto save = game::read<uintptr_t>(reinterpret_cast<uintptr_t>(pm) + game::save_off::kActiveSaveData);
+        if (!save) return 0;
+        uintptr_t found = 0;
+        game::for_each_save_entry(reinterpret_cast<void*>(save + game::save_off::kPuzzleData), [&](uintptr_t elem, uintptr_t v) {
+            if (read_fstring(reinterpret_cast<void*>(elem), 0) != path) return false;
+            found = v;
+            return true;
+        });
+        return found;
+    }
+
+    bool puzzle_solved(const std::string& path)
+    {
+        const uintptr_t r = save_record(path);
+        return r && game::read<uint8_t>(r + game::save_off::kSolved) != 0;
     }
 
     // Calls obj->fn(args...) through ProcessEvent, converting text args to the parameter types.
@@ -404,7 +467,8 @@ class GlimmithCoopNative : public CppUserModBase
     enum class MenuAction { Host, Invite, Leave };
     struct MenuButton
     {
-        UObject* widget;
+        UObject* widget;  // the WBP_MenuButton
+        UObject* holder;  // what sits in the column (our SizeBox wrapper, or the button)
         MenuAction action;
     };
     FName m_fn_menu_opened{};
@@ -469,7 +533,7 @@ class GlimmithCoopNative : public CppUserModBase
     GlimmithCoopNative()
     {
         ModName = STR("GlimmithCoopNative");
-        ModVersion = STR("0.8-cursors");
+        ModVersion = widen(session::kModVersion);
         ModDescription = STR("Co-op sync for The Artisan of Glimmith");
         ModAuthors = STR("GlimmithCoop");
     }
@@ -593,7 +657,10 @@ class GlimmithCoopNative : public CppUserModBase
                 {
                     g_open_cube = nullptr;
                     game::g_undo_floor_grid = nullptr;
-                    m_queue.post([this] { if (m_session) m_session->on_local_exit(); });
+                    m_queue.post([this] {
+                        relock_forced();
+                        if (m_session) m_session->on_local_exit();
+                    });
                 }
                 record_event(name);
             },
@@ -750,6 +817,13 @@ class GlimmithCoopNative : public CppUserModBase
     {
         auto* pc = UObjectGlobals::FindFirstOf(STR("PlayerController"));
         if (!pc || pc == m_map_overlay_pc) return;
+        if (m_map_overlay)
+        {
+            // Rooted below, so still alive: take it off the old viewport and let GC have it.
+            hud::ParamCall remove;
+            if (remove.bind(m_map_overlay, STR("RemoveFromParent"))) remove.call(m_map_overlay);
+            m_map_overlay->ClearRootSet();
+        }
         m_map_overlay = nullptr;
         m_map_overlay_pc = pc;
         auto* lib = resolve_object("/Script/UMG.Default__WidgetBlueprintLibrary");
@@ -767,6 +841,9 @@ class GlimmithCoopNative : public CppUserModBase
         flags = saved;
         auto* w = create.get<UObject*>(STR("ReturnValue"));
         if (!w) { Output::send<LogLevel::Warning>(STR("[GCoopN] map overlay: create failed\n")); return; }
+        // Nothing the GC sees holds this widget (the viewport keeps only its Slate side), so
+        // without this it is collected about a minute later and m_map_overlay dangles.
+        w->SetRootSet();
         for (FProperty* p : TFieldRange<FProperty>(w->GetClassPrivate(), EFieldIterationFlags::IncludeSuper))
             if (p->GetName() == STR("bHasScriptImplementedPaint") && p->IsA<FBoolProperty>())
                 static_cast<FBoolProperty*>(p)->SetPropertyValueInContainer(w, true);
@@ -781,11 +858,233 @@ class GlimmithCoopNative : public CppUserModBase
     UObject* m_map_overlay_pc{nullptr};
     hud::ParamCall m_project_widget;
 
+    // A puzzle this save had not unlocked, opened to follow the host (game::enter_cube forced
+    // its unlocked byte). Locked again once closed, unless it was solved meanwhile, so co-op
+    // never changes which puzzles a save can reach on its own.
+    UObject* m_forced_cube{nullptr};
+    std::string m_forced_path;
+
+    void relock_forced()
+    {
+        if (!m_forced_cube) return;
+        UObject* cube = find_cube_by_path(m_forced_path); // still loaded (and the same object)?
+        if (cube == m_forced_cube && !puzzle_solved(m_forced_path))
+        {
+            *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(cube) + game::kCubeUnlocked) = 0;
+            net_note("locked " + m_forced_path + " again (not solved)");
+        }
+        else if (cube == m_forced_cube)
+            net_note("kept " + m_forced_path + " unlocked: solved in co-op");
+        m_forced_cube = nullptr;
+        m_forced_path.clear();
+    }
+
+    // On-screen co-op messages (joined, left, version mismatch...), newest last, drawn at the
+    // top of the screen by the overlay widget for a few seconds each.
+    struct Notice
+    {
+        std::wstring text;
+        uint64_t until;
+    };
+    std::deque<Notice> m_notices;
+    static constexpr uint64_t kNoticeMs = 9000;
+
+    void post_notice(const std::string& msg)
+    {
+        m_notices.push_back({widen(msg), GetTickCount64() + kNoticeMs});
+        while (m_notices.size() > 3) m_notices.pop_front();
+        Output::send<LogLevel::Verbose>(STR("[GCoopN] notice: {}\n"), widen(msg));
+    }
+
+    // The painted widget's local size. FPaintContext's first member is
+    // `const FGeometry& AllottedGeometry` (a pointer here), and FGeometry starts with its Size.
+    static void paint_size(const uint8_t* ctx, float size[2])
+    {
+        size[0] = 1920;
+        size[1] = 1080;
+        const auto* geo = *reinterpret_cast<const float* const*>(ctx);
+        if (geo && geo[0] > 100 && geo[0] < 20000 && geo[1] > 100 && geo[1] < 20000)
+        {
+            size[0] = geo[0];
+            size[1] = geo[1];
+        }
+    }
+
+    // Dark bars with text, centred at the top.
+    void paint_notices(uint8_t* ctx, size_t ctx_size)
+    {
+        const uint64_t now = GetTickCount64();
+        while (!m_notices.empty() && m_notices.front().until < now) m_notices.pop_front();
+        if (m_notices.empty()) return;
+        float size[2];
+        paint_size(ctx, size);
+        const int32_t font = m_font_size;
+        const float line_h = font * 1.9f;
+        float y = size[1] * 0.06f;
+        for (const auto& n : m_notices)
+        {
+            const float w = static_cast<float>(n.text.size()) * font * 0.55f + font * 2.0f;
+            const float x0 = (size[0] - w) / 2, x1 = x0 + w, yc = y + line_h / 2;
+            // thickness renders at about half the value given
+            m_wpainter.line(ctx, ctx_size, x0, yc, x1, yc, {0.04f, 0.04f, 0.07f, 0.78f}, line_h * 2.0f);
+            const auto& label = game_text(n.text);
+            const float ty = yc - font * 0.72f;
+            m_wpainter.text_font(ctx, ctx_size, label, x0 + font + 2, ty + 2, label_font(), font, {0, 0, 0, 0.9f});
+            m_wpainter.text_font(ctx, ctx_size, label, x0 + font, ty, label_font(), font, {0.96f, 0.93f, 0.84f, 1});
+            y += line_h + 8;
+        }
+    }
+
+    // ---------------- completion badges ----------------
+    // Every player's solved puzzles travel as file stems ("0763"); the map shows one small
+    // square per player (in their colour) above each puzzle they have solved.
+
+    static std::string puzzle_stem(const std::string& path)
+    {
+        const auto slash = path.find_last_of('/');
+        std::string s = slash == std::string::npos ? path : path.substr(slash + 1);
+        if (s.size() > 4 && s.compare(s.size() - 4, 4, ".puz") == 0) s.resize(s.size() - 4);
+        return s;
+    }
+
+    // Our solved puzzles from the active save, sorted, comma-separated.
+    std::string my_done_list()
+    {
+        auto* pm = UObjectGlobals::FindFirstOf(STR("PuzzleManager"));
+        if (!pm) return {};
+        const auto save = game::read<uintptr_t>(reinterpret_cast<uintptr_t>(pm) + game::save_off::kActiveSaveData);
+        if (!save) return {};
+        std::set<std::string> stems;
+        game::for_each_save_entry(reinterpret_cast<void*>(save + game::save_off::kPuzzleData), [&](uintptr_t elem, uintptr_t v) {
+            if (game::read<uint8_t>(v + game::save_off::kSolved)) stems.insert(puzzle_stem(read_fstring(reinterpret_cast<void*>(elem), 0)));
+            return false;
+        });
+        std::string out;
+        for (const auto& s : stems) out += (out.empty() ? "" : ",") + s;
+        return out;
+    }
+
+    uint64_t m_last_done_ms{0};
+    void done_tick(uint64_t now)
+    {
+        if (!m_session || !m_session->active() || now - m_last_done_ms < 2000) return;
+        m_last_done_ms = now;
+        m_session->set_my_done(my_done_list());
+    }
+
+    struct CubeSpot
+    {
+        std::string stem;
+        float loc[3];
+    };
+    std::vector<CubeSpot> m_cube_spots; // puzzle cubes in the current world (built with the overlay)
+    UObject* m_cube_spots_pc{nullptr};
+
+    void build_cube_spots()
+    {
+        if (m_cube_spots_pc == m_map_overlay_pc) return;
+        m_cube_spots_pc = m_map_overlay_pc;
+        m_cube_spots.clear();
+        for (auto* c : all_instances_of(STR("/Script/Geri.PuzzleCube")))
+        {
+            hud::ParamCall get_loc;
+            if (!get_loc.bind(c, STR("K2_GetActorLocation"))) continue;
+            get_loc.call(c);
+            CubeSpot spot{puzzle_stem(puzzle_path(c)), {}};
+            if (auto* r = get_loc.param(STR("ReturnValue"))) std::memcpy(spot.loc, r, sizeof(spot.loc));
+            m_cube_spots.push_back(std::move(spot));
+        }
+        Output::send<LogLevel::Verbose>(STR("[GCoopN] badges: {} puzzle cubes\n"), m_cube_spots.size());
+    }
+
+    // Names of the session's players who have solved the puzzle at path.
+    std::vector<std::pair<int, std::string>> solved_by(const std::string& stem)
+    {
+        std::vector<std::pair<int, std::string>> out;
+        if (!m_session) return out;
+        for (const auto& [pid, name] : m_session->players())
+        {
+            auto it = m_session->done().find(pid);
+            if (it != m_session->done().end() && it->second.count(stem)) out.emplace_back(pid, name);
+        }
+        return out;
+    }
+
+    std::string done_summary()
+    {
+        std::string s;
+        if (m_session)
+            for (const auto& [pid, set] : m_session->done()) s += std::to_string(pid) + ":" + std::to_string(set.size()) + " ";
+        return s;
+    }
+
+    uint64_t m_dbg_badges_drawn{0}, m_dbg_badge_us{0};
+    float m_badge_lift{58.0f}; // pixels above the cube's projected origin
+    float m_badge_size{12.0f};
+
+    void paint_badges(uint8_t* ctx, size_t ctx_size)
+    {
+        if (m_session->done().empty() || !m_project_widget.ok() || !m_map_overlay_pc) return;
+        build_cube_spots();
+        LARGE_INTEGER t0, t1, freq;
+        QueryPerformanceCounter(&t0);
+        float size[2];
+        paint_size(ctx, size);
+        auto* lib = resolve_object("/Script/UMG.Default__WidgetLayoutLibrary");
+        const hud::Color edge{0.05f, 0.05f, 0.08f, 0.9f};
+        uint64_t drawn = 0;
+        for (const auto& spot : m_cube_spots)
+        {
+            const auto who = solved_by(spot.stem);
+            if (who.empty()) continue;
+            m_project_widget.clear();
+            m_project_widget.set<UObject*>(STR("PlayerController"), m_map_overlay_pc);
+            if (auto* p = m_project_widget.param(STR("WorldLocation"))) std::memcpy(p, spot.loc, sizeof(spot.loc));
+            m_project_widget.set<bool>(STR("bPlayerViewportRelative"), false);
+            m_project_widget.call(lib);
+            if (!m_project_widget.get<bool>(STR("ReturnValue"))) continue;
+            float pos[2];
+            std::memcpy(pos, m_project_widget.param(STR("ScreenPosition")), sizeof(pos));
+            if (pos[0] < -20 || pos[1] < -20 || pos[0] > size[0] + 20 || pos[1] > size[1] + 20) continue;
+            const float s = m_badge_size, gap = s + 6, y = pos[1] - m_badge_lift;
+            float x = pos[0] - (static_cast<float>(who.size()) - 1) * gap / 2;
+            for (const auto& [pid, name] : who)
+            {
+                // A near-zero-length thick line is a filled square: its caps extend it by the
+                // thickness, so the length is left out.
+                m_wpainter.line(ctx, ctx_size, x - 0.01f, y, x + 0.01f, y, edge, s + 4);
+                m_wpainter.line(ctx, ctx_size, x - 0.01f, y, x + 0.01f, y, player_color(pid), s);
+                x += gap;
+            }
+            ++drawn;
+        }
+        QueryPerformanceCounter(&t1);
+        QueryPerformanceFrequency(&freq);
+        m_dbg_badges_drawn = drawn;
+        m_dbg_badge_us = static_cast<uint64_t>((t1.QuadPart - t0.QuadPart) * 1000000 / freq.QuadPart);
+    }
+
+    // The pause menu is showing (badges and cursors would draw over it).
+    hud::ParamCall m_menu_in_viewport;
+    UObject* m_menu_in_viewport_owner{nullptr};
+    bool menu_open()
+    {
+        if (!m_menu_owner) return false;
+        if (m_menu_in_viewport_owner != m_menu_owner)
+        {
+            m_menu_in_viewport_owner = m_menu_owner;
+            m_menu_in_viewport.bind(m_menu_owner, STR("IsInViewport"));
+        }
+        if (!m_menu_in_viewport.ok()) return false;
+        m_menu_in_viewport.clear();
+        m_menu_in_viewport.call(m_menu_owner);
+        return m_menu_in_viewport.get<bool>(STR("ReturnValue"));
+    }
+
     void paint_map_overlay(UFunction* on_paint, void* parms)
     {
-        if (!m_session || !m_session->active() || current_cube() || m_session->cursors().empty()) return;
+        ++m_dbg_map_paints;
         if (!m_wpainter.ok() && !m_wpainter.bind(resolve_object("/Script/UMG.Default__WidgetBlueprintLibrary"))) return;
-        if (!m_project_widget.ok() || !m_map_overlay_pc) return;
         uint8_t* ctx = nullptr;
         size_t ctx_size = 0;
         for (FProperty* p : TFieldRange<FProperty>(on_paint, EFieldIterationFlags::None))
@@ -795,6 +1094,11 @@ class GlimmithCoopNative : public CppUserModBase
                 ctx_size = static_cast<size_t>(p->GetSize());
             }
         if (!ctx) return;
+        paint_notices(ctx, ctx_size);
+        if (!m_session || !m_session->active() || current_cube() || menu_open()) return;
+        paint_badges(ctx, ctx_size);
+        if (m_session->cursors().empty()) return;
+        if (!m_project_widget.ok() || !m_map_overlay_pc) return;
         auto* lib = resolve_object("/Script/UMG.Default__WidgetLayoutLibrary");
         const hud::Color shadow{0.05f, 0.05f, 0.08f, 0.85f};
         for (const auto& [pid, c] : m_session->cursors())
@@ -825,9 +1129,11 @@ class GlimmithCoopNative : public CppUserModBase
 
     void cursor_tick(uint64_t now)
     {
+        if (!m_notices.empty()) ensure_map_overlay();
         if (!m_session || !m_session->active()) return;
         ensure_paint_hook();
         ensure_map_overlay();
+        done_tick(now);
         m_session->expire_cursors(now);
         if (now - m_last_cursor_ms < 50) return;
         const std::string payload = local_cursor_payload();
@@ -876,7 +1182,6 @@ class GlimmithCoopNative : public CppUserModBase
     {
         ++m_dbg_draw_calls;
         if (!m_session || !m_session->active() || !m_session->shared_board()) { m_dbg_last_skip = "not in shared puzzle"; return; }
-        if (m_session->cursors().empty()) { m_dbg_last_skip = "no remote cursors"; return; }
         if (!m_wpainter.ok() && !m_wpainter.bind(resolve_object("/Script/UMG.Default__WidgetBlueprintLibrary")))
         {
             m_dbg_last_skip = "widget painter not bound";
@@ -898,7 +1203,34 @@ class GlimmithCoopNative : public CppUserModBase
             ly = oy + gy * scale;
         };
         const hud::Color shadow{0.05f, 0.05f, 0.08f, 0.85f};
-        m_dbg_last_skip = "loop";
+        // "Solved by: ..." above the grid, each name in its player's colour.
+        if (g_open_cube)
+        {
+            const auto who = solved_by(puzzle_stem(puzzle_path(g_open_cube)));
+            if (!who.empty())
+            {
+                const int32_t font = m_font_size - 4;
+                const float y = (std::max)(4.0f, oy - font * 2.2f);
+                // A dark bar like the notices (the grid widget washes out plain text on parchment).
+                size_t chars = 11;
+                for (const auto& w : who) chars += w.second.size() + 2;
+                const float bar_h = font * 1.7f, x0 = ox - font * 0.6f;
+                const float x1 = ox + static_cast<float>(chars) * font * 0.55f + font * 0.4f, yc = y + font * 0.72f;
+                m_wpainter.line(ctx, ctx_size, x0, yc, x1, yc, {0.04f, 0.04f, 0.07f, 0.78f}, bar_h * 2.0f);
+                float x = ox;
+                auto put = [&](const std::wstring& s, hud::Color c) {
+                    const auto& t = game_text(s);
+                    m_wpainter.text_font(ctx, ctx_size, t, x + 2, y + 2, label_font(), font, shadow);
+                    m_wpainter.text_font(ctx, ctx_size, t, x, y, label_font(), font, c);
+                    x += static_cast<float>(s.size()) * font * 0.55f;
+                };
+                put(L"Solved by:", {0.96f, 0.93f, 0.84f, 1});
+                x += font * 0.4f;
+                for (size_t i = 0; i < who.size(); ++i)
+                    put(widen(who[i].second) + (i + 1 < who.size() ? L"," : L""), player_color(who[i].first)), x += font * 0.4f;
+            }
+        }
+        m_dbg_last_skip = m_session->cursors().empty() ? "no remote cursors" : "loop";
         for (const auto& [pid, c] : m_session->cursors())
         {
             if (c.kind != 'P' || c.epoch != m_session->epoch()) continue;
@@ -941,7 +1273,7 @@ class GlimmithCoopNative : public CppUserModBase
     }
 
     // Diagnostics for the overlay (bridge: overlay-debug).
-    uint64_t m_dbg_draw_calls{0}, m_dbg_drawn{0};
+    uint64_t m_dbg_draw_calls{0}, m_dbg_drawn{0}, m_dbg_map_paints{0};
     std::string m_dbg_last_skip;
 
     void draw_overlay(UObject* hudobj)
@@ -1036,6 +1368,12 @@ class GlimmithCoopNative : public CppUserModBase
         }
         m_menu_buttons.clear();
         m_menu_owner = escape;
+        // The game's wrapper boxes around Resume (SizeBox fixes the size, ScaleBox fits the
+        // button into it). Ours get copies of both so they match.
+        UObject* tmpl_scale = call_obj(resume, STR("GetParent"));
+        UObject* tmpl_size = call_obj(tmpl_scale, STR("GetParent"));
+        const bool wrap = tmpl_scale && tmpl_size && tmpl_scale->GetClassPrivate()->GetName() == STR("ScaleBox") &&
+                          tmpl_size->GetClassPrivate()->GetName() == STR("SizeBox");
         const std::pair<MenuAction, const wchar_t*> specs[] = {
             {MenuAction::Host, L"Host co-op"}, {MenuAction::Invite, L"Invite friends"}, {MenuAction::Leave, L"Leave co-op"}};
         for (const auto& [action, label] : specs)
@@ -1044,11 +1382,33 @@ class GlimmithCoopNative : public CppUserModBase
                                     {{STR("WorldContextObject"), escape}, {STR("WidgetType"), resume->GetClassPrivate()}, {STR("OwningPlayer"), pc}});
             if (!button) continue;
             set_text_block(ptr_prop(button, STR("ButtonText")), label, button);
-            auto* slot = call_obj(column, STR("AddChildToVerticalBox"), {{STR("Content"), button}});
-            // The game's buttons sit in centring boxes; centre ours in the column instead.
-            if (slot)
+            UObject* holder = button;
+            if (wrap)
+            {
+                UObject* outer = tmpl_size->GetOuterPrivate(); // the menu's WidgetTree
+                auto* size_box = UObjectGlobals::StaticConstructObject(FStaticConstructObjectParameters(tmpl_size->GetClassPrivate(), outer));
+                auto* scale_box = UObjectGlobals::StaticConstructObject(FStaticConstructObjectParameters(tmpl_scale->GetClassPrivate(), outer));
+                if (size_box && scale_box)
+                {
+                    const CharType* sizes[] = {STR("WidthOverride"), STR("HeightOverride"), STR("MinDesiredWidth"),
+                                               STR("MinDesiredHeight"), STR("MaxDesiredWidth"), STR("MaxDesiredHeight")};
+                    for (const CharType* s : sizes)
+                        if (bool_prop(tmpl_size, (StringType(STR("bOverride_")) + s).c_str()))
+                            copy_via_setter(tmpl_size, s, size_box, (StringType(STR("Set")) + s).c_str());
+                    copy_via_setter(tmpl_scale, STR("Stretch"), scale_box, STR("SetStretch"));
+                    copy_via_setter(tmpl_scale, STR("StretchDirection"), scale_box, STR("SetStretchDirection"));
+                    copy_via_setter(tmpl_scale, STR("UserSpecifiedScale"), scale_box, STR("SetUserSpecifiedScale")); // 0.9
+                    copy_via_setter(resume, STR("RenderTransform"), button, STR("SetRenderTransform")); // shifted 50 px right
+                    copy_slot(ptr_prop(resume, STR("Slot")), call_obj(scale_box, STR("AddChild"), {{STR("Content"), button}}));
+                    copy_slot(ptr_prop(tmpl_scale, STR("Slot")), call_obj(size_box, STR("AddChild"), {{STR("Content"), scale_box}}));
+                    holder = size_box;
+                }
+            }
+            auto* slot = call_obj(column, STR("AddChildToVerticalBox"), {{STR("Content"), holder}});
+            if (holder != button) copy_slot(ptr_prop(tmpl_size, STR("Slot")), slot);
+            else if (slot) // no wrapper: centre the button in the column
                 if (auto* fn = slot->GetFunctionByNameInChain(STR("SetHorizontalAlignment"))) invoke(slot, fn, {"2"}); // HAlign_Center
-            m_menu_buttons.push_back({button, action});
+            m_menu_buttons.push_back({button, holder, action});
         }
         Output::send<LogLevel::Verbose>(STR("[GCoopN] menu: added {} co-op buttons\n"), m_menu_buttons.size());
         update_menu_buttons();
@@ -1073,8 +1433,8 @@ class GlimmithCoopNative : public CppUserModBase
                 set_text_block(ptr_prop(b.widget, STR("ButtonText")), host ? L"End co-op" : L"Leave co-op", b.widget);
                 break;
             }
-            if (auto* fn = b.widget->GetFunctionByNameInChain(STR("SetVisibility")))
-                invoke(b.widget, fn, {show ? "0" : "1"}); // ESlateVisibility: 0 Visible, 1 Collapsed
+            if (auto* fn = b.holder->GetFunctionByNameInChain(STR("SetVisibility")))
+                invoke(b.holder, fn, {show ? "0" : "1"}); // ESlateVisibility: 0 Visible, 1 Collapsed
         }
     }
 
@@ -1324,7 +1684,17 @@ class GlimmithCoopNative : public CppUserModBase
             if (!cube) return false;
             // Direct call (works whatever the camera or mouse is doing, and for puzzles this save
             // hasn't unlocked); fall back to the simulated click if natives are off.
-            if (game::enter_cube(cube, true)) return true;
+            bool forced = false;
+            if (game::enter_cube(cube, true, &forced))
+            {
+                if (forced)
+                {
+                    m_forced_cube = cube;
+                    m_forced_path = path;
+                    net_note("opened " + path + ", which this save has not unlocked yet");
+                }
+                return true;
+            }
             m_enter_cube = cube;
             m_enter_started = GetTickCount64();
             m_enter_phase = 0;
@@ -1342,6 +1712,14 @@ class GlimmithCoopNative : public CppUserModBase
         };
         api.now_ms = [] { return GetTickCount64(); };
         api.log = [](const std::string& m) { Output::send<LogLevel::Verbose>(STR("[GCoopN] session: {}\n"), widen(m)); };
+        api.notice = [this](const std::string& m) { post_notice(m); };
+        api.ended = [this] {
+            m_queue.post([this] {
+                m_session->leave();
+                if (m_lobby) m_lobby->leave();
+                update_menu_buttons();
+            });
+        };
         return api;
     }
 
@@ -1376,7 +1754,7 @@ class GlimmithCoopNative : public CppUserModBase
         using Args = std::vector<std::string>;
 
         m_bridge.add("ping", "-> mod version and whether native functions verified", [](const Args&) {
-            return std::string("{\"ok\":true,\"version\":\"0.8-cursors\",\"native\":") + (game::g_ok ? "true" : "false") + "}";
+            return std::string("{\"ok\":true,\"version\":\"") + session::kModVersion + "\",\"native\":" + (game::g_ok ? "true" : "false") + "}";
         });
 
         m_bridge.add("state", "-> full board state of the open puzzle (edges, cells, regions, cursor...)", [](const Args&) {
@@ -1633,13 +2011,51 @@ class GlimmithCoopNative : public CppUserModBase
             std::vector<std::string> lines;
             for (const auto& b : m_menu_buttons)
             {
-                auto* fn = b.widget->GetFunctionByNameInChain(STR("GetVisibility"));
-                std::string vis = fn ? invoke(b.widget, fn, {}) : "?";
+                auto* fn = b.holder->GetFunctionByNameInChain(STR("GetVisibility"));
+                std::string vis = fn ? invoke(b.holder, fn, {}) : "?";
                 const auto p = vis.find("\"ReturnValue\":");
                 lines.push_back(std::string(b.action == MenuAction::Host ? "host" : b.action == MenuAction::Invite ? "invite" : "leave") +
                                 " visibility=" + (p != std::string::npos ? vis.substr(p + 14, 1) : "?"));
             }
             return "{\"ok\":true,\"buttons\":" + json_lines(lines) + "}";
+        });
+
+        m_bridge.add("getprop", "<object> <property> [property...] -> raw value (hex; as float too when 4 bytes; bools decoded)", [](const Args& a) {
+            if (a.size() < 2) return gcoop::json_error("usage: getprop <object> <property> [property...]");
+            UObject* obj = resolve_object(a[0]);
+            if (!obj) return gcoop::json_error("no object " + a[0]);
+            std::vector<std::string> lines;
+            for (size_t i = 1; i < a.size(); ++i)
+            {
+                FProperty* p = find_prop(obj, widen(a[i]).c_str());
+                if (!p) { lines.push_back(a[i] + " = (no such property)"); continue; }
+                if (p->IsA<FBoolProperty>())
+                {
+                    lines.push_back(a[i] + " = " + (static_cast<FBoolProperty*>(p)->GetPropertyValueInContainer(obj) ? "true" : "false"));
+                    continue;
+                }
+                const auto* bytes = reinterpret_cast<const uint8_t*>(obj) + p->GetOffset_ForInternal();
+                const int32_t n = (std::min)(p->GetSize(), 64);
+                std::string h;
+                char b[4];
+                for (int32_t k = 0; k < n; ++k) { snprintf(b, sizeof(b), "%02x", bytes[k]); h += b; }
+                if (n == 4) { float f; std::memcpy(&f, bytes, 4); h += " (" + std::to_string(f) + ")"; }
+                lines.push_back(a[i] + " = " + h);
+            }
+            return "{\"ok\":true,\"values\":" + json_lines(lines) + "}";
+        });
+
+        m_bridge.add("notice", "[\"<text>\"] -> show an on-screen co-op message (tests); no text: list the current ones", [this](const Args& a) {
+            if (a.empty())
+            {
+                std::vector<std::string> lines;
+                for (const auto& n : m_notices) lines.push_back(narrow(n.text));
+                return "{\"ok\":true,\"notices\":" + json_lines(lines) + "}";
+            }
+            std::string s;
+            for (const auto& x : a) s += (s.empty() ? "" : " ") + x;
+            post_notice(s);
+            return std::string("{\"ok\":true,\"notices\":") + std::to_string(m_notices.size()) + "}";
         });
 
         m_bridge.add("overlay-debug", "-> cursor overlay diagnostics", [this](const Args&) {
@@ -1651,10 +2067,14 @@ class GlimmithCoopNative : public CppUserModBase
             return "{\"ok\":true,\"draw_calls\":" + std::to_string(m_dbg_draw_calls) + ",\"drawn\":" + std::to_string(m_dbg_drawn) +
                    ",\"last\":" + gcoop::json_str(m_dbg_last_skip) + ",\"painter\":" + (m_painter.ok() ? "true" : "false") +
                    ",\"shared\":" + ((m_session && m_session->shared_board()) ? "true" : "false") +
-                   ",\"epoch\":" + std::to_string(m_session ? m_session->epoch() : -1) + ",\"cursors\":" + gcoop::json_str(cur) + "}";
+                   ",\"epoch\":" + std::to_string(m_session ? m_session->epoch() : -1) + ",\"cursors\":" + gcoop::json_str(cur) +
+                   ",\"map_overlay\":" + gcoop::json_str(hex(reinterpret_cast<uintptr_t>(m_map_overlay))) + ",\"map_paints\":" + std::to_string(m_dbg_map_paints) +
+                   ",\"wpainter\":" + (m_wpainter.ok() ? "true" : "false") + ",\"cube_spots\":" + std::to_string(m_cube_spots.size()) +
+                   ",\"badges_drawn\":" + std::to_string(m_dbg_badges_drawn) + ",\"badge_us\":" + std::to_string(m_dbg_badge_us) +
+                   ",\"done\":" + gcoop::json_str(done_summary()) + "}";
         });
 
-        m_bridge.add("overlay-style", "[aa=0|1] [trail=px] [cursor=px] [size=pt] [font=N] -> tune / show the cursor overlay style", [this](const Args& a) {
+        m_bridge.add("overlay-style", "[aa=0|1] [trail=px] [cursor=px] [size=pt] [font=N] [lift=px] -> tune / show the cursor overlay style", [this](const Args& a) {
             auto fonts = loaded_fonts();
             for (const auto& kv : a)
             {
@@ -1666,6 +2086,8 @@ class GlimmithCoopNative : public CppUserModBase
                 else if (k == "cursor") m_cursor_thick = std::stof(v);
                 else if (k == "size") m_font_size = std::stoi(v);
                 else if (k == "font" && std::stoul(v) < fonts.size()) m_label_font = fonts[std::stoul(v)];
+                else if (k == "lift") m_badge_lift = std::stof(v);
+                else if (k == "badge") m_badge_size = std::stof(v);
             }
             std::vector<std::string> names;
             for (auto* f : fonts) names.push_back((f == label_font() ? "* " : "  ") + narrow(f->GetFullName()));

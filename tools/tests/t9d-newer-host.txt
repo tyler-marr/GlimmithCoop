@@ -1,0 +1,5 @@
+# Test 9d: the game joins a host on a different version with the same protocol: allowed, with a warning.
+expect ^HELLO 3 4000
+wait 2500
+send BYE
+wait 1500

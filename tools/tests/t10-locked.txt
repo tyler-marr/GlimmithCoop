@@ -1,0 +1,7 @@
+# Test 10: the host opens a puzzle this save has not unlocked; the game (client) must follow,
+# then lock it again after EXIT. run-t10.ps1 checks the game side.
+expect ^HELLO 3 8000
+send ENTER 2 0 AGeri/Puzzles/Zone2/7-1SPR/0503.puz SNAPSHOT
+wait 9000
+send EXIT 2
+wait 4000

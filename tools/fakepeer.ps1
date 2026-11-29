@@ -19,7 +19,9 @@ param(
     [int]$Port = 27700,
     [Parameter(Mandatory)] [string]$Script,
     [string]$Name = "fakepeer",
-    [int]$Protocol = 2
+    [int]$Protocol = 3,
+    [string]$Version = "0.9",
+    [switch]$NoWelcome          # host: answer HELLO only through the script (e.g. send BYE ...)
 )
 $ErrorActionPreference = "Stop"
 $start = Get-Date
@@ -62,7 +64,8 @@ function OnLine([string]$line) {
     if ($Mode -eq "host") {
         switch ($parts[0]) {
             "HELLO" {
-                Send ("WELCOME 1 $Name {0} {1}" -f $state.epoch, $state.seq)
+                if ($NoWelcome) { break }
+                Send ("WELCOME 1 $Name {0} {1} {2}" -f $state.epoch, $state.seq, $Version)
                 Send "PLAYERS 0:$Name,1:game"
             }
             "SYNC" { Log "   (client asked for SYNC)" }
@@ -99,7 +102,7 @@ function Pump([int]$ms) {
     } while ((Get-Date) -lt $until)
 }
 
-if ($Mode -eq "client") { Send "HELLO $Protocol $Name"; Pump 500 }
+if ($Mode -eq "client") { if ($Protocol -ge 3) { Send "HELLO $Protocol $Name $Version" } else { Send "HELLO $Protocol $Name" }; Pump 500 }
 
 $ok = $true
 foreach ($raw in Get-Content $Script) {
