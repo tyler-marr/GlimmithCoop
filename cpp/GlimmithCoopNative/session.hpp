@@ -49,8 +49,8 @@ namespace session
 {
     // Protocol 3 (0.9): mod versions in HELLO/WELCOME, "BYE version" refusal. Builds 0.8 and
     // older speak protocol 2 and answer a mismatch with "BYE protocol mismatch (host 2)".
-    constexpr int kProtocol = 3;
-    constexpr const char* kModVersion = "0.9";
+    constexpr int kProtocol = 4; // 4: OUTLINE and FILL actions
+    constexpr const char* kModVersion = "0.9.1";
 
     // What the session needs from the game. All calls happen on the game thread.
     struct GameApi

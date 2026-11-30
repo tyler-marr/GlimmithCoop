@@ -93,6 +93,36 @@ namespace game
     // Found 2026-11-29 from writes to GeriMapCamera+0x4C0.
     constexpr uintptr_t kRvaCubeEnter = 0xDB6040;
     constexpr size_t kCubeUnlocked = 0x4F8;
+    // Found 2026-11-30 from the UI's input bindings (0xDA4F40..): TertiaryClick (middle mouse,
+    // 0xDC3D40) and OutlineRegion (0xDC8C40) both run an input frame and, when the mouse is idle,
+    // call OutlineRegion(grid, cell under cursor = widget+0x408) = border around that shape.
+    // FloodPaint (0xDAD2D0) calls FloodPaint(gridWidget, selected colour), which runs its own
+    // input frame and fills at the cursor.
+    constexpr uintptr_t kRvaOutlineRegion = 0xDC88E0;
+    constexpr size_t kOutlineStolen = 19; // push rbp,rbx,rdi; lea rbp,[rsp-180h]; sub rsp,280h
+    constexpr uintptr_t kRvaFloodPaint = 0xDAD0C0;
+    constexpr size_t kFloodStolen = 16;   // push rbp,rbx,rdi; lea rbp,[rsp-47h]; sub rsp,0A0h
+    constexpr size_t kHoverCell = 0x408;  // in the grid widget: cell coord {vtbl, X, Y}
+    // UPuzzleGrid +0x28: float state of the auto-colour picker (0xDC9A10 adds a constant and uses
+    // the fraction; called by press, release and FloodPaint for colour 0 / -1). Found 2026-11-30.
+    constexpr size_t kGridColorSeed = 0x28;
+
+    inline void* grid_of(void* grid_widget)
+    {
+        void* grid = nullptr;
+        if (grid_widget) std::memcpy(&grid, reinterpret_cast<const uint8_t*>(grid_widget) + widget_off::kGrid, 8);
+        return grid;
+    }
+    inline uint32_t color_seed(void* grid)
+    {
+        uint32_t s = 0;
+        if (grid) std::memcpy(&s, reinterpret_cast<const uint8_t*>(grid) + kGridColorSeed, 4);
+        return s;
+    }
+    inline void set_color_seed(void* grid, uint32_t s)
+    {
+        if (grid) std::memcpy(reinterpret_cast<uint8_t*>(grid) + kGridColorSeed, &s, 4);
+    }
 
     struct Sig
     {
@@ -111,6 +141,8 @@ namespace game
         {kRvaGridRedo, {0x48, 0x8B, 0xC4, 0x41, 0x54, 0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00, 0x48, 0x89, 0x58, 0xF0}},
         {kRvaGridRefresh, {0x4C, 0x8B, 0xDC, 0x53, 0x56, 0x48, 0x81, 0xEC, 0xE8, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x3D}},
         {kRvaCubeEnter, {0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x49, 0x8D, 0x6B, 0xA1, 0x48, 0x81, 0xEC, 0xC8, 0x00, 0x00, 0x00}},
+        {kRvaOutlineRegion, {0x40, 0x55, 0x53, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x80, 0xFE, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0x80}},
+        {kRvaFloodPaint, {0x40, 0x55, 0x53, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xB9, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00}},
     };
 
     inline uintptr_t g_base = 0;
@@ -219,6 +251,8 @@ namespace game
     inline void* g_release_original = nullptr;
     inline void* g_undo_original = nullptr;
     inline void* g_redo_original = nullptr;
+    inline void* g_outline_original = nullptr;
+    inline void* g_flood_original = nullptr;
     // Local action capture. Replays (override set) are not recorded unless g_simulate_local
     // is on (test tooling: treat replayed input as if the local player did it).
     inline actions::Recorder* g_recorder = nullptr;
@@ -298,11 +332,12 @@ namespace game
     // `left` is 1 for the left button, 0 for the right (e.g. right-drag in Drawing mode erases).
     inline void __fastcall press_detour(void* widget, uint8_t left, int32_t color, uint8_t mode)
     {
+        const uint32_t seed_before = color_seed(grid_of(widget)); // the press may pick a colour
         reinterpret_cast<void(__fastcall*)(void*, uint8_t, int32_t, uint8_t)>(g_press_original)(widget, left, color, mode);
         if (capturing_local())
         {
             auto [x, y] = cursor_of(widget);
-            g_recorder->begin_gesture(widget, mode, color, left, x, y);
+            g_recorder->begin_gesture(widget, mode, color, left, x, y, seed_before);
         }
     }
 
@@ -341,6 +376,92 @@ namespace game
         }
     }
 
+    struct FCellCoordinate
+    {
+        const void* vtbl;
+        int32_t X;
+        int32_t Y;
+    };
+    static_assert(sizeof(FCellCoordinate) == 0x10);
+
+    inline void __fastcall outline_detour(void* grid, FCellCoordinate* cell)
+    {
+        const uint32_t seed_before = color_seed(grid);
+        const int32_t cx = cell ? cell->X : 0, cy = cell ? cell->Y : 0;
+        reinterpret_cast<void(__fastcall*)(void*, FCellCoordinate*)>(g_outline_original)(grid, cell);
+        // Not while a gesture is being recorded: then it is part of that gesture.
+        if (cell && capturing_local() && !g_recorder->active())
+        {
+            actions::Action a;
+            a.kind = actions::Action::Kind::Outline;
+            a.cell_x = cx;
+            a.cell_y = cy;
+            a.has_seed = true;
+            a.seed = seed_before;
+            a.depth_after = history_depth(grid);
+            g_recorder->push(std::move(a));
+        }
+    }
+
+    inline void __fastcall flood_detour(void* widget, int32_t color)
+    {
+        const uint32_t seed_before = color_seed(grid_of(widget));
+        reinterpret_cast<void(__fastcall*)(void*, int32_t)>(g_flood_original)(widget, color);
+        if (capturing_local() && !g_recorder->active())
+        {
+            actions::Action a;
+            a.kind = actions::Action::Kind::Fill;
+            a.color = color;
+            a.has_seed = true;
+            a.seed = seed_before;
+            a.points.push_back(cursor_of(widget));
+            a.depth_after = history_depth_of_widget(widget);
+            g_recorder->push(std::move(a));
+        }
+    }
+
+    // Replays put the remote player's position into the widget's cursor fields. Put the local
+    // player's back afterwards, or their cursor (and a drag in progress) jumps to where the
+    // other player drew until they move the mouse.
+    struct CursorSave
+    {
+        static constexpr size_t kFrom = 0x374, kTo = 0x394; // pixel history + grid cursor
+        uint8_t bytes[kTo - kFrom];
+        void* widget;
+        explicit CursorSave(void* w) : widget(w) { std::memcpy(bytes, reinterpret_cast<const uint8_t*>(w) + kFrom, sizeof(bytes)); }
+        ~CursorSave() { std::memcpy(reinterpret_cast<uint8_t*>(widget) + kFrom, bytes, sizeof(bytes)); }
+    };
+
+    // Applies a remote OUTLINE on the grid shown by grid_widget.
+    inline bool replay_outline(void* grid_widget, int32_t x, int32_t y)
+    {
+        if (!g_ok || !grid_widget) return false;
+        void* grid;
+        std::memcpy(&grid, reinterpret_cast<const uint8_t*>(grid_widget) + widget_off::kGrid, 8);
+        if (!grid) return false;
+        FCellCoordinate cell{};
+        std::memcpy(&cell.vtbl, reinterpret_cast<const uint8_t*>(grid_widget) + kHoverCell, 8); // same coordinate type
+        cell.X = x;
+        cell.Y = y;
+        g_applying_remote = true;
+        reinterpret_cast<void(__fastcall*)(void*, FCellCoordinate*)>(g_base + kRvaOutlineRegion)(grid, &cell);
+        g_applying_remote = false;
+        return true;
+    }
+
+    // Applies a remote FILL: flood paint with `color` at grid point (x, y).
+    inline bool replay_fill(void* grid_widget, int32_t color, float x, float y)
+    {
+        if (!g_ok || !g_cursor_update_original || !grid_widget) return false;
+        CursorSave keep(grid_widget);
+        g_override_widget = grid_widget;
+        g_override_x = x;
+        g_override_y = y;
+        reinterpret_cast<void(__fastcall*)(void*, int32_t)>(g_base + kRvaFloodPaint)(grid_widget, color);
+        g_override_widget = nullptr;
+        return true;
+    }
+
     // Replays one pointer gesture in grid space within the current game-thread step:
     // press at points[0], one input frame per point, release at the last point.
     // Returns false if natives are unavailable.
@@ -348,6 +469,7 @@ namespace game
                                uint8_t left = 1)
     {
         if (!g_ok || !g_cursor_update_original || points.empty()) return false;
+        CursorSave keep(grid_widget);
         g_override_widget = grid_widget;
         g_override_x = points.front().first;
         g_override_y = points.front().second;
