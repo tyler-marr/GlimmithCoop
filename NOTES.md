@@ -335,3 +335,23 @@ First Steam session with Logan on 0.9 showed 289 desyncs on 0791. Causes found a
   checked through FWeakObjectPtr before use.
 - Protocol 4 / 0.9.1. tools/tests/run-t13.ps1 covers outline, fill, auto-colour taps, cursor and
   palette (ALL PASS); t9, t10, t11 re-run and pass. Bridge: `inputaction`, `palette`.
+
+## In-game updater (after 0.9.1)
+- `updater.hpp`: about 8 s after start (and again when the pause menu opens, if it has been 30 min
+  or more) it asks api.github.com/repos/tyler-marr/GlimmithCoop/releases/latest for the tag and
+  the .zip asset (plus its `digest` sha256 when GitHub gives one). If the tag is newer, it shows a
+  notice and an **Update to X** pause-menu button. The button downloads the zip with WinHTTP,
+  checks the SHA-256, unpacks it with System32\tar.exe, and copies each changed file from `mod\`
+  into Geri\Binaries\Win64. UE4SS-settings.ini is skipped so players keep their own settings.
+- Loaded DLLs can't be overwritten but can be renamed, so a file in use is moved to
+  `<name>.gcoop-old` and the new file is copied in its place. The next start deletes the
+  `.gcoop-old` files. After installing, the button reads **Quit to update** and calls
+  KismetSystemLibrary.QuitGame.
+- `check` is an Unreal macro, so the method is called `start_check`.
+- Tested with a fake 9.9.9 release from a local HttpListener (`update check <url>`):
+  - Install while running: OK.
+  - Wrong digest: refused, and the button shows **Retry update**.
+  - Quit button: the game exits.
+  - Restart: the new DLL loads and the leftover is removed.
+  - Against real GitHub on 0.9.1: up to date.
+- Bridge: `update [check [url] | install | menu]`, and `menu click update`.

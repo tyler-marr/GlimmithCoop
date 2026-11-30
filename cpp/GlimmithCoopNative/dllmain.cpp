@@ -37,6 +37,7 @@
 #include "probe.hpp"
 #include "session.hpp"
 #include "steam.hpp"
+#include "updater.hpp"
 
 using namespace RC;
 using namespace RC::Unreal;
@@ -465,7 +466,7 @@ class GlimmithCoopNative : public CppUserModBase
     std::map<std::string, std::vector<std::vector<uint8_t>>> m_snaps; // grid-snap test command
 
     // Co-op buttons added to the pause menu (WBP_EscapeMenu): Host / Invite / Leave.
-    enum class MenuAction { Host, Invite, Leave };
+    enum class MenuAction { Host, Invite, Leave, Update };
     struct MenuButton
     {
         UObject* widget;  // the WBP_MenuButton
@@ -701,6 +702,8 @@ class GlimmithCoopNative : public CppUserModBase
             {false, true, STR("GlimmithCoopNative"), STR("GamePump")});
 
         m_started_ms = GetTickCount64();
+        if (const int n = gcoop::update::remove_leftovers())
+            Output::send<LogLevel::Verbose>(STR("[GCoopN] update: removed {} file(s) left from the last update\n"), n);
         m_steam_ok = steam::load(m_steam_error);
         if (m_steam_ok)
         {
@@ -1460,6 +1463,7 @@ class GlimmithCoopNative : public CppUserModBase
     void inject_menu_buttons(UObject* escape)
     {
         if (!escape) return;
+        update_recheck_on_menu();
         menu_alive();
         if (escape == m_menu_owner && !m_menu_buttons.empty())
         {
@@ -1491,7 +1495,8 @@ class GlimmithCoopNative : public CppUserModBase
         const bool wrap = tmpl_scale && tmpl_size && tmpl_scale->GetClassPrivate()->GetName() == STR("ScaleBox") &&
                           tmpl_size->GetClassPrivate()->GetName() == STR("SizeBox");
         const std::pair<MenuAction, const wchar_t*> specs[] = {
-            {MenuAction::Host, L"Host co-op"}, {MenuAction::Invite, L"Invite friends"}, {MenuAction::Leave, L"Leave co-op"}};
+            {MenuAction::Host, L"Host co-op"}, {MenuAction::Invite, L"Invite friends"}, {MenuAction::Leave, L"Leave co-op"},
+            {MenuAction::Update, L"Update GlimmithCoop"}};
         for (const auto& [action, label] : specs)
         {
             auto* button = call_obj(lib, STR("Create"),
@@ -1549,6 +1554,21 @@ class GlimmithCoopNative : public CppUserModBase
                 show = active;
                 set_text_block(ptr_prop(b.widget, STR("ButtonText")), host ? L"End co-op" : L"Leave co-op", b.widget);
                 break;
+            case MenuAction::Update:
+            {
+                using S = gcoop::update::State;
+                const S s = m_updater.state();
+                const std::wstring ver = widen(m_updater.latest());
+                std::wstring label;
+                if (s == S::Available) label = L"Update to " + ver;
+                else if (s == S::Downloading) label = L"Updating...";
+                else if (s == S::Installed) label = L"Quit to update";
+                else if (s == S::Failed && m_update_tried) label = L"Retry update";
+                show = !label.empty();
+                m_update_label = label;
+                if (show) set_text_block(ptr_prop(b.widget, STR("ButtonText")), label, b.widget);
+                break;
+            }
             }
             if (auto* fn = b.holder->GetFunctionByNameInChain(STR("SetVisibility")))
                 invoke(b.holder, fn, {show ? "0" : "1"}); // ESlateVisibility: 0 Visible, 1 Collapsed
@@ -1557,6 +1577,30 @@ class GlimmithCoopNative : public CppUserModBase
 
     void on_menu_button(MenuAction action)
     {
+        if (action == MenuAction::Update)
+        {
+            using S = gcoop::update::State;
+            const S s = m_updater.state();
+            if (s == S::Available || s == S::Failed)
+            {
+                m_update_tried = true;
+                m_updater.install();
+            }
+            else if (s == S::Installed)
+            {
+                // The new files are in place; they load when the game starts again.
+                auto* pc = UObjectGlobals::FindFirstOf(STR("PlayerController"));
+                auto* lib = resolve_object("/Script/Engine.Default__KismetSystemLibrary");
+                if (pc && lib)
+                {
+                    if (m_session) m_session->leave();
+                    if (m_lobby) m_lobby->leave();
+                    call_obj(lib, STR("QuitGame"), {{STR("WorldContextObject"), pc}, {STR("SpecificPlayer"), pc}}); // EQuitPreference::Quit
+                }
+            }
+            update_menu_buttons();
+            return;
+        }
         if (!m_steam_ok || !m_lobby) return;
         switch (action)
         {
@@ -1594,6 +1638,7 @@ class GlimmithCoopNative : public CppUserModBase
         }
         if (m_session && m_session->active()) m_session->tick(m_recorder.drain());
         cursor_tick(now_ms);
+        update_tick(now_ms);
 
         // Keep the pause-menu buttons in step with the session (it can end on its own, e.g. the
         // host leaves): refresh whenever active/host state changes.
@@ -1603,6 +1648,60 @@ class GlimmithCoopNative : public CppUserModBase
             m_menu_state = state;
             if (!m_menu_buttons.empty()) update_menu_buttons();
         }
+    }
+
+    // ---------------- updates ----------------
+
+    gcoop::update::Updater m_updater{session::kModVersion};
+    gcoop::update::State m_update_seen{gcoop::update::State::Idle};
+    bool m_update_checked_once{false};
+    bool m_update_tried{false}; // the player pressed Update (so install failures are shown)
+    std::wstring m_update_label; // what the Update button says (tests)
+    static constexpr uint64_t kUpdateFirstCheckMs = 8000, kUpdateRecheckMs = 30 * 60 * 1000;
+
+    // Checks GitHub shortly after start, then again (when the pause menu opens) every half hour.
+    // Announces a new version once and reports download / install progress on screen.
+    void update_tick(uint64_t now_ms)
+    {
+        if (!m_update_checked_once && now_ms - m_started_ms > kUpdateFirstCheckMs)
+        {
+            m_update_checked_once = true;
+            m_updater.start_check();
+        }
+        using S = gcoop::update::State;
+        const S s = m_updater.state();
+        if (s == m_update_seen) return;
+        const S was = m_update_seen;
+        m_update_seen = s;
+        const std::string ver = m_updater.latest();
+        switch (s)
+        {
+        case S::Available:
+            net_note("update: " + ver + " available");
+            if (was != S::Available)
+                post_notice("GlimmithCoop " + ver + " is out (you have " + std::string(session::kModVersion) + "). Press Esc, then Update to " + ver + ".");
+            break;
+        case S::UpToDate: net_note("update: up to date (" + ver + ")"); break;
+        case S::Downloading: post_notice("Downloading GlimmithCoop " + ver + "..."); break;
+        case S::Installed:
+            net_note("update: " + m_updater.log());
+            post_notice("Updated to GlimmithCoop " + ver + ". It starts working next time you start the game (Esc, then Quit to update).");
+            break;
+        case S::Failed:
+            net_note(m_updater.error());
+            if (was == S::Downloading) post_notice("Update failed: " + m_updater.error());
+            break;
+        default: break;
+        }
+        if (!m_menu_buttons.empty()) update_menu_buttons();
+    }
+
+    void update_recheck_on_menu()
+    {
+        using S = gcoop::update::State;
+        const S s = m_updater.state();
+        if ((s == S::UpToDate || (s == S::Failed && !m_update_tried)) && GetTickCount64() - m_updater.checked_ms() > kUpdateRecheckMs)
+            m_updater.start_check();
     }
 
     void net_note(const std::string& msg)
@@ -1886,6 +1985,21 @@ class GlimmithCoopNative : public CppUserModBase
             return std::string("{\"ok\":true,\"version\":\"") + session::kModVersion + "\",\"native\":" + (game::g_ok ? "true" : "false") + "}";
         });
 
+        m_bridge.add("update", "[check [url] | install | menu] -> in-game updater state; check asks GitHub (or url) for the latest release",
+                     [this](const Args& a) {
+            if (!a.empty() && a[0] == "check")
+            {
+                if (a.size() > 1) m_updater.set_source(widen(a[1]));
+                m_updater.start_check();
+            }
+            else if (!a.empty() && a[0] == "install") { m_update_tried = true; m_updater.install(); }
+            else if (!a.empty() && a[0] == "menu") on_menu_button(MenuAction::Update);
+            static const char* names[] = {"idle", "checking", "uptodate", "available", "downloading", "installed", "failed"};
+            return std::string("{\"ok\":true,\"state\":\"") + names[static_cast<int>(m_updater.state())] + "\",\"current\":" +
+                   gcoop::json_str(session::kModVersion) + ",\"latest\":" + gcoop::json_str(m_updater.latest()) +
+                   ",\"error\":" + gcoop::json_str(m_updater.error()) + ",\"log\":" + gcoop::json_str(m_updater.log()) + "}";
+        });
+
         m_bridge.add("state", "-> full board state of the open puzzle (edges, cells, regions, cursor...)", [](const Args&) {
             auto* cube = current_cube();
             auto* grid = current_grid();
@@ -2115,7 +2229,7 @@ class GlimmithCoopNative : public CppUserModBase
                          return std::string("{\"ok\":true}");
                      });
 
-        m_bridge.add("menu", "inject | show | hide | click <host|invite|leave> | list -> pause-menu co-op buttons (tests)", [this](const Args& a) {
+        m_bridge.add("menu", "inject | show | hide | click <host|invite|leave|update> | list -> pause-menu co-op buttons (tests)", [this](const Args& a) {
             if (a.empty()) return gcoop::json_error("usage: menu inject|show|hide|click <host|invite|leave>|list");
             auto* escape = UObjectGlobals::FindFirstOf(STR("WBP_EscapeMenu_C"));
             if (!escape) return gcoop::json_error("no escape menu yet");
@@ -2131,7 +2245,7 @@ class GlimmithCoopNative : public CppUserModBase
             }
             else if (a[0] == "click" && a.size() > 1)
             {
-                const MenuAction want = a[1] == "host" ? MenuAction::Host : a[1] == "invite" ? MenuAction::Invite : MenuAction::Leave;
+                const MenuAction want = a[1] == "host" ? MenuAction::Host : a[1] == "invite" ? MenuAction::Invite : a[1] == "update" ? MenuAction::Update : MenuAction::Leave;
                 for (const auto& b : m_menu_buttons)
                     if (b.action == want)
                         if (auto* fn = b.widget->GetFunctionByNameInChain(
@@ -2144,8 +2258,9 @@ class GlimmithCoopNative : public CppUserModBase
                 auto* fn = b.holder->GetFunctionByNameInChain(STR("GetVisibility"));
                 std::string vis = fn ? invoke(b.holder, fn, {}) : "?";
                 const auto p = vis.find("\"ReturnValue\":");
-                lines.push_back(std::string(b.action == MenuAction::Host ? "host" : b.action == MenuAction::Invite ? "invite" : "leave") +
-                                " visibility=" + (p != std::string::npos ? vis.substr(p + 14, 1) : "?"));
+                const char* nm = b.action == MenuAction::Host ? "host" : b.action == MenuAction::Invite ? "invite" : b.action == MenuAction::Update ? "update" : "leave";
+                lines.push_back(std::string(nm) + " visibility=" + (p != std::string::npos ? vis.substr(p + 14, 1) : "?") +
+                                (b.action == MenuAction::Update ? " text=" + narrow(m_update_label) : std::string()));
             }
             return "{\"ok\":true,\"buttons\":" + json_lines(lines) + "}";
         });
