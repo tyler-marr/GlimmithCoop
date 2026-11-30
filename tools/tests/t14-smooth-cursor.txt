@@ -1,0 +1,70 @@
+# Test 14: smooth cursors. The game hosts in a puzzle; this guest drags right in 0.25-unit
+# steps every 50 ms (x 2.0 -> 9.5 at y 5.5) while the driver samples where the cursor is drawn.
+expect ^ENTER 1 0 \S+ 5000
+send CUR 1 P 2.000 5.500 0
+wait 600
+send CUR 1 P 2.000 5.500 1
+wait 50
+send CUR 1 P 2.250 5.500 1
+wait 50
+send CUR 1 P 2.500 5.500 1
+wait 50
+send CUR 1 P 2.750 5.500 1
+wait 50
+send CUR 1 P 3.000 5.500 1
+wait 50
+send CUR 1 P 3.250 5.500 1
+wait 50
+send CUR 1 P 3.500 5.500 1
+wait 50
+send CUR 1 P 3.750 5.500 1
+wait 50
+send CUR 1 P 4.000 5.500 1
+wait 50
+send CUR 1 P 4.250 5.500 1
+wait 50
+send CUR 1 P 4.500 5.500 1
+wait 50
+send CUR 1 P 4.750 5.500 1
+wait 50
+send CUR 1 P 5.000 5.500 1
+wait 50
+send CUR 1 P 5.250 5.500 1
+wait 50
+send CUR 1 P 5.500 5.500 1
+wait 50
+send CUR 1 P 5.750 5.500 1
+wait 50
+send CUR 1 P 6.000 5.500 1
+wait 50
+send CUR 1 P 6.250 5.500 1
+wait 50
+send CUR 1 P 6.500 5.500 1
+wait 50
+send CUR 1 P 6.750 5.500 1
+wait 50
+send CUR 1 P 7.000 5.500 1
+wait 50
+send CUR 1 P 7.250 5.500 1
+wait 50
+send CUR 1 P 7.500 5.500 1
+wait 50
+send CUR 1 P 7.750 5.500 1
+wait 50
+send CUR 1 P 8.000 5.500 1
+wait 50
+send CUR 1 P 8.250 5.500 1
+wait 50
+send CUR 1 P 8.500 5.500 1
+wait 50
+send CUR 1 P 8.750 5.500 1
+wait 50
+send CUR 1 P 9.000 5.500 1
+wait 50
+send CUR 1 P 9.250 5.500 1
+wait 50
+send CUR 1 P 9.500 5.500 1
+wait 50
+wait 800
+send CUR 1 P 9.500 5.500 0
+wait 500

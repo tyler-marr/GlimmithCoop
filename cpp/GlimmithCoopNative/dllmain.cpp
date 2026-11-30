@@ -1222,7 +1222,8 @@ class GlimmithCoopNative : public CppUserModBase
             if (c.kind != 'M') continue;
             m_project_widget.clear();
             m_project_widget.set<UObject*>(STR("PlayerController"), m_map_overlay_pc);
-            const float loc[3] = {c.x, c.y, c.z};
+            float loc[3];
+            cursor_pos(c, loc[0], loc[1], loc[2]);
             if (auto* p = m_project_widget.param(STR("WorldLocation"))) std::memcpy(p, loc, sizeof(loc));
             m_project_widget.set<bool>(STR("bPlayerViewportRelative"), false);
             m_project_widget.call(lib);
@@ -1261,6 +1262,20 @@ class GlimmithCoopNative : public CppUserModBase
             m_last_cursor_payload = payload;
             m_last_cursor_ms = now;
         }
+    }
+
+    // Where to draw a remote cursor now: kCursorDelayMs in the past, between received samples.
+    // Returns the playback time used (for cutting the trail).
+    static uint64_t cursor_pos(const session::Session::RemoteCursor& c, float& x, float& y, float& z)
+    {
+        const uint64_t rt = GetTickCount64() - session::Session::kCursorDelayMs;
+        if (!c.position_at(rt, x, y, z))
+        {
+            x = c.x;
+            y = c.y;
+            z = c.z;
+        }
+        return rt;
     }
 
     static hud::Color player_color(int pid, float alpha = 1.0f)
@@ -1353,22 +1368,26 @@ class GlimmithCoopNative : public CppUserModBase
             if (c.kind != 'P' || c.epoch != m_session->epoch()) continue;
             auto name_it = m_session->players().find(pid);
             const std::wstring name = name_it == m_session->players().end() ? L"player" : widen(name_it->second);
-            // trail
+            // trail, up to where the (delayed) cursor is now
+            float cgx, cgy, cgz;
+            const uint64_t rt = cursor_pos(c, cgx, cgy, cgz);
+            float x, y;
+            to_local(cgx, cgy, x, y);
             float px = 0, py = 0;
             bool have_prev = false;
-            for (const auto& [tx, ty] : c.trail)
+            const auto trail_col = player_color(pid, c.pressed ? 0.9f : 0.5f);
+            for (size_t i = 0; i < c.trail.size(); ++i)
             {
+                if (i < c.trail_t.size() && c.trail_t[i] > rt) break;
                 float qx, qy;
-                to_local(tx, ty, qx, qy);
-                if (have_prev)
-                    m_wpainter.line(ctx, ctx_size, px, py, qx, qy, player_color(pid, c.pressed ? 0.9f : 0.5f), m_trail_thick);
+                to_local(c.trail[i].first, c.trail[i].second, qx, qy);
+                if (have_prev) m_wpainter.line(ctx, ctx_size, px, py, qx, qy, trail_col, m_trail_thick);
                 px = qx;
                 py = qy;
                 have_prev = true;
             }
+            if (have_prev && c.pressed) m_wpainter.line(ctx, ctx_size, px, py, x, y, trail_col, m_trail_thick);
             // cursor: a diamond outline with a dark edge, then the name
-            float x, y;
-            to_local(c.x, c.y, x, y);
             const float r = c.pressed ? 10.0f : 8.0f;
             const float d[5][2] = {{x, y - r}, {x + r, y}, {x, y + r}, {x - r, y}, {x, y - r}};
             for (int i = 0; i < 4; ++i)
@@ -1418,23 +1437,27 @@ class GlimmithCoopNative : public CppUserModBase
             if (c.kind == 'P' && in_shared_puzzle && c.epoch == m_session->epoch())
             {
                 // trail while they hold the button
+                float cgx, cgy, cgz;
+                const uint64_t rt = cursor_pos(c, cgx, cgy, cgz);
                 float px = 0, py = 0;
                 bool have_prev = false;
-                for (const auto& [tx, ty] : c.trail)
+                for (size_t i = 0; i < c.trail.size(); ++i)
                 {
+                    if (i < c.trail_t.size() && c.trail_t[i] > rt) break;
                     float qx, qy;
-                    grid_to_screen(gw, tx, ty, qx, qy);
+                    grid_to_screen(gw, c.trail[i].first, c.trail[i].second, qx, qy);
                     if (have_prev) m_painter.line(hudobj, px, py, qx, qy, player_color(pid, c.pressed ? 0.9f : 0.5f), 5.0f);
                     px = qx;
                     py = qy;
                     have_prev = true;
                 }
-                if (!grid_to_screen(gw, c.x, c.y, sx, sy)) continue;
+                if (!grid_to_screen(gw, cgx, cgy, sx, sy)) continue;
             }
             else if (c.kind == 'M' && !current_cube() && m_project.ok() && m_calls_pc)
             {
                 m_project.clear();
-                const float world[3] = {c.x, c.y, c.z};
+                float world[3];
+                cursor_pos(c, world[0], world[1], world[2]);
                 if (auto* wl = m_project.param(STR("WorldLocation"))) std::memcpy(wl, world, sizeof(world));
                 m_project.call(m_calls_pc);
                 if (!m_project.get<bool>(STR("ReturnValue"))) continue;
@@ -2315,8 +2338,13 @@ class GlimmithCoopNative : public CppUserModBase
             std::string cur;
             if (m_session)
                 for (const auto& [pid, c] : m_session->cursors())
+                {
+                    float ix, iy, iz;
+                    cursor_pos(c, ix, iy, iz);
                     cur += std::to_string(pid) + ":" + c.kind + " e" + std::to_string(c.epoch) + " (" + std::to_string(c.x) + "," +
-                           std::to_string(c.y) + ") p" + std::to_string(c.pressed) + " trail" + std::to_string(c.trail.size()) + "; ";
+                           std::to_string(c.y) + ") drawn (" + std::to_string(ix) + "," + std::to_string(iy) + ") p" + std::to_string(c.pressed) +
+                           " trail" + std::to_string(c.trail.size()) + "; ";
+                }
             return "{\"ok\":true,\"draw_calls\":" + std::to_string(m_dbg_draw_calls) + ",\"drawn\":" + std::to_string(m_dbg_drawn) +
                    ",\"last\":" + gcoop::json_str(m_dbg_last_skip) + ",\"painter\":" + (m_painter.ok() ? "true" : "false") +
                    ",\"shared\":" + ((m_session && m_session->shared_board()) ? "true" : "false") +

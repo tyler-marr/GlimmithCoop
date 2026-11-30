@@ -369,3 +369,14 @@ First Steam session with Logan on 0.9 showed 289 desyncs on 0791. Causes found a
   screenshot. t9, t10, t11 and t13 pass. Bridge: `redraw`, and `grid-snap load <n> partial` for
   the old behaviour.
 - Earlier tests missed it: they compared grid arrays, never the picture.
+## Smooth remote cursors (2026-11-30)
+- Cursors arrive about every 50 ms. Each remote cursor keeps a short timeline of samples
+  (RemoteCursor::add_sample). Samples arriving in a bunch are spread at least 20 ms apart, but no
+  more than 150 ms behind real time. After a pause, a copy of the resting point is added so
+  movement starts from there. Drawing uses the position 100 ms in the past (kCursorDelayMs),
+  between the two samples around that time, and trail points only appear once the cursor
+  reaches them. Puzzle overlay, HUD fallback and map overlay all use cursor_pos().
+- No protocol change: only the receiving side differs.
+- tools/tests/run-t14.ps1: a fake guest drags in 0.25-unit steps every 50 ms while the bridge
+  samples the drawn position (overlay-debug now shows it). 81 of 130 readings fell between the
+  sent points, none went backwards, and it ended on the last point. t9, t11 and t13 still pass.
