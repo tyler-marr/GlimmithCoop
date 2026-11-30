@@ -380,3 +380,27 @@ First Steam session with Logan on 0.9 showed 289 desyncs on 0791. Causes found a
 - tools/tests/run-t14.ps1: a fake guest drags in 0.25-unit steps every 50 ms while the bridge
   samples the drawn position (overlay-debug now shows it). 81 of 130 readings fell between the
   sent points, none went backwards, and it ended on the last point. t9, t11 and t13 still pass.
+## Drawing at the same time (2026-11-30, 0.9.4 with Logan)
+- Symptom: both drawing at once -> 225 DESYNCs in 0795, from seq 9 to the end. Nothing ever put
+  the boards back in step.
+- Cause: a move from the other player was replayed (press, move, release on the same grid
+  widget) while the local player still held the mouse. On the guest that broke the held stroke,
+  so its board differed from the host's order. Reproduced by run-t15 -Defer off (guest case fails).
+- Fix 1, deferral: Session::local_busy() (the recorder is mid-gesture; capped at 15 s). While
+  busy, the host queues SUBMITs (m_deferred_submits) and the guest queues ORDERs
+  (m_deferred_orders). flush_deferred() runs after the tick's local actions: the host orders its
+  finished stroke first, then the queued ones; the guest's stroke becomes pending and the queued
+  ORDERs go through the normal rollback. HASH waits until the queue is empty.
+- Fix 2, self-heal: on DESYNC, a guest with nothing pending sends SYNC (at most every 3 s). The
+  host answers with ENTER, and the guest reloads the board. Stats: resyncs, deferred.
+- Fix 3: api.apply sets g_applying_remote for every action. Re-applied moves in a rollback were
+  captured as new local moves whenever the cursor override didn't mark them (simlocal in tests).
+- Tests:
+  - run-t15 (game as host and as guest, holding a stroke while a crossing one arrives): with
+    -Defer off the guest fails; with deferral on, both pass twice.
+  - run-t16 (DESYNC -> SYNC -> fresh board): pass.
+  - t9, t10, t11 and t14 pass.
+  - t13's flood and cursor checks fail while the real mouse is over the game window, because the
+    game reads it. Run t13 with the mouse off the game.
+- Bridge: `hold <x> <y> [mode color button] | hold move <x> <y> | hold release`, `defer on|off`.
+  run-t14 takes its screenshot only with -Shot, since an in-game shot stalls a background game.

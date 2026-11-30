@@ -20,7 +20,7 @@ param(
     [Parameter(Mandatory)] [string]$Script,
     [string]$Name = "fakepeer",
     [int]$Protocol = 4,
-    [string]$Version = "0.9.4",
+    [string]$Version = "0.9.5",
     [switch]$NoWelcome          # host: answer HELLO only through the script (e.g. send BYE ...)
 )
 $ErrorActionPreference = "Stop"

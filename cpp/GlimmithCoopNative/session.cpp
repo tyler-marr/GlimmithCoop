@@ -176,6 +176,7 @@ namespace session
             ++m_epoch;
             m_seq = 0;
             m_hash_at.clear();
+            m_deferred_submits.clear();
             m_host_puzzle = puzzle;
             m_game.set_undo_floor(true);
             host_send_enter(-1);
@@ -428,6 +429,38 @@ namespace session
         return true;
     }
 
+    bool Session::local_busy()
+    {
+        const bool busy = m_defer_enabled && m_game.local_busy && m_game.local_busy();
+        if (!busy)
+        {
+            m_busy_since = 0;
+            return false;
+        }
+        const uint64_t now = m_game.now_ms();
+        if (!m_busy_since) m_busy_since = now;
+        return now - m_busy_since < 15000; // never hold others' moves forever (a missed release)
+    }
+
+    void Session::flush_deferred()
+    {
+        if (local_busy()) return;
+        if (!m_deferred_submits.empty())
+        {
+            std::vector<DeferredSubmit> held;
+            held.swap(m_deferred_submits);
+            if (!m_host_puzzle.empty())
+                for (const auto& d : held) host_order(d.peer, d.cseq, d.action, true);
+        }
+        if (!m_deferred_orders.empty())
+        {
+            std::vector<Buffered> held;
+            held.swap(m_deferred_orders);
+            if (m_follow == Follow::Synced)
+                for (const auto& b : held) client_on_order(b.seq, b.player_id, b.cseq, b.action);
+        }
+    }
+
     void Session::expire_cursors(uint64_t now)
     {
         for (auto it = m_cursors.begin(); it != m_cursors.end();)
@@ -522,7 +555,8 @@ namespace session
                     note("bad SUBMIT from " + std::to_string(peer));
                     return;
                 }
-                host_order(peer, cseq, a, true);
+                if (local_busy() || !m_deferred_submits.empty()) m_deferred_submits.push_back({peer, cseq, a});
+                else host_order(peer, cseq, a, true);
             }
             else if (cmd == "HASH")
             {
@@ -592,6 +626,7 @@ namespace session
             m_target_seq = seq;
             m_buffer.clear();
             m_pending.clear();
+            m_deferred_orders.clear();
             m_follow = Follow::Opening;
             m_opening_since = m_game.now_ms();
             m_last_open_attempt = 0;
@@ -608,6 +643,7 @@ namespace session
             m_target_puzzle.clear();
             m_buffer.clear();
             m_pending.clear();
+            m_deferred_orders.clear();
             m_game.set_undo_floor(false);
             if (was_following && !m_game.current_puzzle().empty()) m_game.close_puzzle();
             note("host closed the puzzle");
@@ -624,6 +660,7 @@ namespace session
                 return;
             }
             if (m_follow == Follow::Opening) m_buffer.push_back({seq, pid, cseq, a});
+            else if (m_follow == Follow::Synced && (local_busy() || !m_deferred_orders.empty())) m_deferred_orders.push_back({seq, pid, cseq, a});
             else if (m_follow == Follow::Synced) client_on_order(seq, pid, cseq, a);
             // Idle (wandered off): ignore; SYNC on return brings a fresh snapshot.
         }
@@ -643,6 +680,17 @@ namespace session
         {
             ++m_stats.desyncs;
             note("host reports desync: " + line);
+            // Don't stay out of step: ask for the host's board (at most every 3 s, and only when
+            // nothing of ours is in flight, or the fresh copy would miss it).
+            const uint64_t now = m_game.now_ms();
+            if (m_follow == Follow::Synced && m_pending.empty() && m_deferred_orders.empty() && !local_busy() &&
+                now - m_last_resync_ask > 3000)
+            {
+                m_last_resync_ask = now;
+                ++m_stats.resyncs;
+                m_transport->send(0, "SYNC");
+                note("asked the host for its board to resync");
+            }
         }
         else if (cmd == "BYE")
         {
@@ -693,6 +741,9 @@ namespace session
                 ++m_stats.local_sent;
             }
         }
+
+        // 1b. Moves held back during a local drag go in now, after it (and ordered after it).
+        flush_deferred();
 
         // 2. Network input.
         std::vector<net::Event> events;
@@ -760,7 +811,7 @@ namespace session
                 while (m_hash_at.size() > 256) m_hash_at.erase(m_hash_at.begin());
             }
         }
-        else if (m_follow == Follow::Synced && m_pending.empty() && m_seq > m_hash_sent_seq && m_my_id >= 0 && m_game.in_puzzle())
+        else if (m_follow == Follow::Synced && m_pending.empty() && m_deferred_orders.empty() && m_seq > m_hash_sent_seq && m_my_id >= 0 && m_game.in_puzzle())
         {
             m_hash_sent_seq = m_seq;
             m_transport->send(0, "HASH " + std::to_string(m_epoch) + " " + std::to_string(m_seq) + " " + hex64(m_game.board_hash()));
@@ -779,7 +830,7 @@ namespace session
         s += ",\"my_id\":" + std::to_string(m_my_id) + ",\"epoch\":" + std::to_string(m_epoch) + ",\"seq\":" + std::to_string(m_seq);
         s += ",\"puzzle\":\"" + json_escape(is_host() ? m_host_puzzle : m_target_puzzle) + "\",\"follow\":\"" + follow + "\"";
         s += ",\"pending\":" + std::to_string(m_pending.size()) + ",\"buffered\":" + std::to_string(m_buffer.size());
-        s += ",\"rollbacks\":" + std::to_string(m_stats.rollbacks) + ",\"desyncs\":" + std::to_string(m_stats.desyncs);
+        s += ",\"rollbacks\":" + std::to_string(m_stats.rollbacks) + ",\"desyncs\":" + std::to_string(m_stats.desyncs) + ",\"resyncs\":" + std::to_string(m_stats.resyncs) + ",\"deferred\":" + std::to_string(m_deferred_submits.size() + m_deferred_orders.size());
         s += ",\"syncs\":" + std::to_string(m_stats.syncs);
         s += ",\"remote_applied\":" + std::to_string(m_stats.remote_applied) + ",\"local_sent\":" + std::to_string(m_stats.local_sent);
         s += ",\"players\":{";

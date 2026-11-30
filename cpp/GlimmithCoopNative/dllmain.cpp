@@ -464,6 +464,7 @@ class GlimmithCoopNative : public CppUserModBase
     bool m_have_snapshot{false};
 
     std::map<std::string, std::vector<std::vector<uint8_t>>> m_snaps; // grid-snap test command
+    uint8_t m_hold_left{1};                                           // hold test command
 
     // Co-op buttons added to the pause menu (WBP_EscapeMenu): Host / Invite / Leave.
     enum class MenuAction { Host, Invite, Leave, Update };
@@ -1895,7 +1896,14 @@ class GlimmithCoopNative : public CppUserModBase
         session::GameApi api;
         api.in_puzzle = [] { return current_grid() != nullptr && current_grid_widget() != nullptr; };
         api.depth = [] { return game::history_depth(current_grid()); };
-        api.apply = [this](const actions::Action& a) { return apply_action(a).find("\"ok\":true") != std::string::npos; };
+        // Others' moves (and our own re-applied in a rollback) are never captured as new local moves.
+        api.apply = [this](const actions::Action& a) {
+            const bool was = game::g_applying_remote;
+            game::g_applying_remote = true;
+            const bool ok = apply_action(a).find("\"ok\":true") != std::string::npos;
+            game::g_applying_remote = was;
+            return ok;
+        };
         api.step_history = [](int n) {
             auto* ui = puzzle_ui();
             if (!ui) return;
@@ -1950,6 +1958,7 @@ class GlimmithCoopNative : public CppUserModBase
             game::g_undo_floor_depth = on ? game::history_depth(grid) : 0;
         };
         api.now_ms = [] { return GetTickCount64(); };
+        api.local_busy = [this] { return m_recorder.active(); };
         api.log = [](const std::string& m) { Output::send<LogLevel::Verbose>(STR("[GCoopN] session: {}\n"), widen(m)); };
         api.notice = [this](const std::string& m) { post_notice(m); };
         api.ended = [this] {
@@ -2439,6 +2448,12 @@ class GlimmithCoopNative : public CppUserModBase
             return "{\"ok\":true,\"palette\":\"" + s + "\"}";
         });
 
+        m_bridge.add("defer", "<on|off> -> hold others' moves while the local player is mid-drag (default on; off = 0.9.4 behaviour, tests)", [this](const Args& a) {
+            if (a.size() != 1 || !m_session) return gcoop::json_error("usage: defer <on|off>");
+            m_session->set_defer(a[0] == "on");
+            return std::string("{\"ok\":true}");
+        });
+
         m_bridge.add("simlocal", "<on|off> -> treat replayed input as local (tests capture)", [](const Args& a) {
             if (a.size() != 1) return gcoop::json_error("usage: simlocal <on|off>");
             game::g_simulate_local = a[0] == "on";
@@ -2474,6 +2489,41 @@ class GlimmithCoopNative : public CppUserModBase
                 if (i % 8 == 7) hexs += ' ';
             }
             return "{\"ok\":true,\"bytes_3e0\":\"" + hexs + "\"}";
+        });
+
+        // A gesture in three steps, so a test can keep the button "held" while other moves arrive.
+        // The cursor stays pinned to the given point between steps (as if the mouse were held still).
+        m_bridge.add("hold", "<x> <y> [mode] [color] [button] | move <x> <y> | release -> a held gesture in steps (tests; use simlocal on to capture)",
+                     [this](const Args& a) {
+            auto* gw = current_grid_widget();
+            if (!gw) return gcoop::json_error("not in a puzzle");
+            if (!game::g_ok || !game::g_cursor_update_original) return gcoop::json_error("native functions disabled");
+            if (!a.empty() && a[0] == "release")
+            {
+                game::g_override_widget = gw;
+                game::input_frame(gw);
+                game::pointer_release(gw, m_hold_left);
+                game::g_override_widget = nullptr;
+                return std::string("{\"ok\":true}");
+            }
+            if (!a.empty() && a[0] == "move")
+            {
+                if (a.size() < 3) return gcoop::json_error("usage: hold move <x> <y>");
+                game::g_override_widget = gw;
+                game::g_override_x = std::stof(a[1]);
+                game::g_override_y = std::stof(a[2]);
+                game::input_frame(gw);
+                return std::string("{\"ok\":true}");
+            }
+            if (a.size() < 2) return gcoop::json_error("usage: hold <x> <y> [mode] [color] [button]");
+            auto [color, mode] = ui_color_mode(a, 2);
+            m_hold_left = a.size() > 4 ? static_cast<uint8_t>(to_int(a[4])) : 1;
+            game::g_override_widget = gw;
+            game::g_override_x = std::stof(a[0]);
+            game::g_override_y = std::stof(a[1]);
+            game::input_frame(gw);
+            game::pointer_press(gw, color, mode, m_hold_left);
+            return std::string("{\"ok\":true}");
         });
 
         m_bridge.add("drag", "<x1> <y1> <x2> <y2> [steps] [mode] [color] [button] -> replay press, move, release", [this](const Args& a) {
