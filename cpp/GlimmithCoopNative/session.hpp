@@ -50,12 +50,13 @@ namespace session
     // Protocol 3 (0.9): mod versions in HELLO/WELCOME, "BYE version" refusal. Builds 0.8 and
     // older speak protocol 2 and answer a mismatch with "BYE protocol mismatch (host 2)".
     constexpr int kProtocol = 4; // 4: OUTLINE and FILL actions
-    constexpr const char* kModVersion = "0.9.4";
+    constexpr const char* kModVersion = "0.9.5";
 
     // What the session needs from the game. All calls happen on the game thread.
     struct GameApi
     {
         std::function<bool()> in_puzzle;                         // a puzzle is open and its grid exists
+        std::function<bool()> local_busy;                        // the local player is mid-gesture (button held)
         std::function<std::string()> current_puzzle;             // open puzzle path, "" if none
         std::function<int32_t()> depth;                          // shared undo history length
         std::function<bool(const actions::Action&)> apply;       // apply as remote (not captured)
@@ -79,6 +80,7 @@ namespace session
 
         bool active() const { return m_transport != nullptr; }
         bool is_host() const { return m_transport && m_transport->is_host(); }
+        void set_defer(bool on) { m_defer_enabled = on; }
 
         void host(std::unique_ptr<net::Transport> t);
         void join(std::unique_ptr<net::Transport> t);
@@ -144,6 +146,7 @@ namespace session
             int remote_applied{0};
             int local_sent{0};
             int syncs{0};
+            int resyncs{0};  // fresh boards asked for after a DESYNC
         };
         const Stats& stats() const { return m_stats; }
 
@@ -198,6 +201,21 @@ namespace session
         std::string m_target_snapshot;
         int m_target_seq{0};
         std::vector<Buffered> m_buffer;        // ORDERs received while opening
+        // Moves from others that arrive while the local player is mid-drag wait until the
+        // release: replaying them under a held gesture changed that gesture (desyncs when two
+        // people drew at once). Host: SUBMITs not yet ordered. Client: ORDERs not yet applied.
+        struct DeferredSubmit
+        {
+            int peer, cseq;
+            actions::Action action;
+        };
+        std::vector<DeferredSubmit> m_deferred_submits;
+        std::vector<Buffered> m_deferred_orders;
+        uint64_t m_busy_since{0};
+        uint64_t m_last_resync_ask{0};
+        bool m_defer_enabled{true}; // tests can switch it off to show the old behaviour
+        bool local_busy();
+        void flush_deferred();
         uint64_t m_last_open_attempt{0};
         uint64_t m_opening_since{0};
         uint64_t m_hello_sent{0};              // until WELCOME; 0 once welcomed or warned

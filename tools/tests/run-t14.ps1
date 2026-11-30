@@ -1,6 +1,6 @@
 # Test 14 driver: remote cursors are drawn smoothly (interpolated between the 50 ms samples).
 # Assumes the game is on the map or in a puzzle (run-game.ps1).
-param([string]$Puzzle = "0763")
+param([string]$Puzzle = "0763", [switch]$Shot)   # -Shot: in-game screenshot mid-drag (can stall a background game)
 $tools = Split-Path $PSScriptRoot
 $g = "$tools\gcoop.ps1"
 $s = & $g state -Raw | ConvertFrom-Json
@@ -13,7 +13,7 @@ $end = (Get-Date).AddSeconds(8)
 while ((Get-Date) -lt $end -and $job.State -eq "Running") {
     $d = (& $g overlay-debug -Raw | ConvertFrom-Json)
     if ($d.cursors -match 'drawn \(([-\d.]+),([-\d.]+)\) p1') { $xs += [double]$Matches[1] }
-    if (-not $shot -and $xs.Count -gt 0 -and $xs[-1] -gt 5.5) { & $g console "shot showui" -Raw | Out-Null; $shot = $true }
+    if ($Shot -and -not $shot -and $xs.Count -gt 0 -and $xs[-1] -gt 5.5) { & $g console "shot showui" -Raw | Out-Null; $shot = $true }
 }
 Wait-Job $job -Timeout 20 | Out-Null
 $verdict = Receive-Job $job | Select-Object -Last 1

@@ -1,5 +1,5 @@
 # Test 9b: same-version guest is welcomed and the host's version comes back.
-expect ^WELCOME \d+ \S+ \d+ \d+ 0\.9\.4$ 4000
+expect ^WELCOME \d+ \S+ \d+ \d+ 0\.9\.5$ 4000
 wait 1500
 send BYE
 wait 500
