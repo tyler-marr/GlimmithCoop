@@ -25,6 +25,7 @@ To uninstall, run the Setup exe with `/Uninstall`, or delete `dwmapi.dll` and th
 - On the map, small squares in each player's colour sit above the puzzles they've solved. Inside a puzzle, a "Solved by" line names them.
 - If the host opens a puzzle you haven't unlocked yet, you're taken in anyway. Afterwards it's locked again on your save, unless you solved it together.
 - Middle-click outlines, flood fills and auto colours come out the same for everyone, and everyone shares the host's colour wheel. Changing the wheel changes it for everyone.
+- When a new version is out, the game tells you. Press **Esc → Update to …**, then **Quit to update** and start the game again. Only the first install needs the Setup exe.
 - Everyone needs the same GlimmithCoop version. If versions differ, a message at the top of the screen says so. Joins, leaves and other co-op events show there too.
 
 ## How it works
