@@ -2191,7 +2191,14 @@ class GlimmithCoopNative : public CppUserModBase
             return done ? std::string("{\"ok\":true}") : gcoop::json_error(err);
         });
 
-        m_bridge.add("grid-snap", "save <name> | load <name> [norefresh|dd44a0] -> copy board arrays out of / into the live grid (tests)",
+        m_bridge.add("redraw", "-> rebuild the open puzzle's visuals from its board data (full refresh)", [](const Args&) {
+            auto* grid = current_grid();
+            if (!grid || !game::g_ok) return gcoop::json_error("not in a puzzle");
+            game::full_refresh(grid);
+            return std::string("{\"ok\":true}");
+        });
+
+        m_bridge.add("grid-snap", "save <name> | load <name> [norefresh|partial|dd44a0] -> copy board arrays out of / into the live grid (tests)",
                      [this](const Args& a) {
                          if (a.size() < 2) return gcoop::json_error("usage: grid-snap save|load <name> [norefresh|dd44a0]");
                          auto* grid = current_grid();
@@ -2225,7 +2232,8 @@ class GlimmithCoopNative : public CppUserModBase
                          }
                          const std::string mode = a.size() > 2 ? a[2] : "";
                          if (mode == "dd44a0") reinterpret_cast<void(__fastcall*)(void*)>(game::g_base + 0xDD44A0)(grid);
-                         if (mode != "norefresh") reinterpret_cast<void(__fastcall*)(void*)>(game::g_base + 0xDAC4B0)(grid);
+                         if (mode == "partial") reinterpret_cast<void(__fastcall*)(void*)>(game::g_base + 0xDAC4B0)(grid);
+                         else if (mode != "norefresh") game::full_refresh(grid);
                          return std::string("{\"ok\":true}");
                      });
 

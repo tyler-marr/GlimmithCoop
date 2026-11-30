@@ -562,6 +562,21 @@ namespace game
         return out;
     }
 
+    // Refresh 0xDAC4B0 normally only tells the board's visuals about the changes queued in the
+    // grid's change lists (+0x320..+0x360). Arrays written directly queue nothing, so the
+    // picture kept showing the old board (0.9.2, first session on a puzzle the guest had never
+    // opened). The game's own whole-board loads (0xDD0F05, 0xDF42E5) set the byte at +0x368
+    // first, which makes the refresh broadcast a full rebuild instead; do the same.
+    constexpr size_t kGridFullRefresh = 0x368;
+    inline void full_refresh(void* grid)
+    {
+        auto* flag = reinterpret_cast<uint8_t*>(grid) + kGridFullRefresh;
+        const uint8_t was = *flag;
+        *flag = 1;
+        reinterpret_cast<void(__fastcall*)(void*)>(g_base + kRvaGridRefresh)(grid);
+        *flag = was;
+    }
+
     // Writes a snapshot into the live grid and refreshes it. Fails (false) if sizes differ.
     inline bool load_board_snapshot(void* grid, const std::vector<uint8_t>& snap)
     {
@@ -588,7 +603,7 @@ namespace game
             std::memcpy(reinterpret_cast<void*>(data), snap.data() + at, n);
             at += n;
         }
-        reinterpret_cast<void(__fastcall*)(void*)>(g_base + kRvaGridRefresh)(grid);
+        full_refresh(grid);
         return true;
     }
 
