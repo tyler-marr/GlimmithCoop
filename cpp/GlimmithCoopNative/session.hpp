@@ -50,7 +50,7 @@ namespace session
     // Protocol 3 (0.9): mod versions in HELLO/WELCOME, "BYE version" refusal. Builds 0.8 and
     // older speak protocol 2 and answer a mismatch with "BYE protocol mismatch (host 2)".
     constexpr int kProtocol = 4; // 4: OUTLINE and FILL actions
-    constexpr const char* kModVersion = "0.9.3";
+    constexpr const char* kModVersion = "0.9.4";
 
     // What the session needs from the game. All calls happen on the game thread.
     struct GameApi
@@ -94,15 +94,31 @@ namespace session
         std::string status_json() const;
 
         // ---- cursors ----
+        // Cursors arrive about every 50 ms (less when still). They are drawn kCursorDelayMs in the
+        // past, between the two samples around that time, so movement is smooth rather than jumpy.
+        static constexpr uint64_t kCursorDelayMs = 100;
         struct RemoteCursor
         {
+            struct Sample
+            {
+                uint64_t t;      // playback time (receive time, evened out)
+                float x, y, z;
+            };
             char kind{'N'};          // 'P' puzzle (grid units), 'M' map (world), 'N' none
             int epoch{0};
-            float x{}, y{}, z{};
+            float x{}, y{}, z{};     // latest received
             bool pressed{false};
             std::vector<std::pair<float, float>> trail; // points while pressed (puzzle)
+            std::vector<uint64_t> trail_t;              // playback time of each trail point
+            std::deque<Sample> samples;
             uint64_t updated{0};
             uint64_t released_at{0};
+
+            // Adds a received position; returns its playback time.
+            uint64_t add_sample(uint64_t now, float sx, float sy, float sz);
+            // Position at playback time t (interpolated; held at the ends). False if none yet.
+            bool position_at(uint64_t t, float& ox, float& oy, float& oz) const;
+            void clear_trail() { trail.clear(); trail_t.clear(); }
         };
         // Send our own cursor (payload as in the protocol, without the epoch). Rate-limit outside.
         void send_cursor(const std::string& payload);

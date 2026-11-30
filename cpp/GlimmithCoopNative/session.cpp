@@ -338,6 +338,7 @@ namespace session
         auto& c = m_cursors[pid];
         const uint64_t now = m_game.now_ms();
         c.updated = now;
+        const int prev_epoch = c.epoch;
         c.epoch = epoch;
         if (kind == 'P')
         {
@@ -345,12 +346,18 @@ namespace session
             int pressed = 0;
             in >> x >> y >> pressed;
             const bool was = c.kind == 'P' && c.pressed;
-            if (pressed && !was) c.trail.clear();          // a new press starts a new trail
+            if (c.kind != 'P' || prev_epoch != epoch) c.samples.clear(); // another board: don't glide across
+            const uint64_t t = c.add_sample(now, x, y, 0);
+            if (pressed && !was) c.clear_trail();           // a new press starts a new trail
             if (!pressed && was) c.released_at = now;       // trail fades after release
             if (pressed)
             {
                 if (c.trail.empty() || std::abs(c.trail.back().first - x) + std::abs(c.trail.back().second - y) > 0.02f)
-                    if (c.trail.size() < 2000) c.trail.emplace_back(x, y);
+                    if (c.trail.size() < 2000)
+                    {
+                        c.trail.emplace_back(x, y);
+                        c.trail_t.push_back(t);
+                    }
             }
             c.kind = 'P';
             c.x = x;
@@ -359,17 +366,66 @@ namespace session
         }
         else if (kind == 'M')
         {
+            if (c.kind != 'M') c.samples.clear();
             in >> c.x >> c.y >> c.z;
+            c.add_sample(now, c.x, c.y, c.z);
             c.kind = 'M';
             c.pressed = false;
-            c.trail.clear();
+            c.clear_trail();
         }
         else
         {
             c.kind = 'N';
             c.pressed = false;
-            c.trail.clear();
+            c.clear_trail();
+            c.samples.clear();
         }
+    }
+
+    uint64_t Session::RemoteCursor::add_sample(uint64_t now, float sx, float sy, float sz)
+    {
+        constexpr uint64_t kStep = 50; // the sender's rate
+        uint64_t t = now;
+        if (!samples.empty())
+        {
+            const Sample last = samples.back();
+            if (now > last.t + 3 * kStep)
+            {
+                // Moving again after a pause: start from where it rested, one step ago, rather
+                // than gliding over the whole pause.
+                samples.push_back({now - kStep, last.x, last.y, last.z});
+            }
+            else
+            {
+                // Messages that arrive bunched together are spread out again (at least 20 ms
+                // apart), but never more than 150 ms behind real time.
+                t = (std::max)(now, last.t + 20);
+                if (t > now + 150) t = now;
+                if (t < last.t) samples.clear();
+            }
+        }
+        samples.push_back({t, sx, sy, sz});
+        while (samples.size() > 64 || (samples.size() > 2 && samples[1].t + 2000 < now)) samples.pop_front();
+        return t;
+    }
+
+    bool Session::RemoteCursor::position_at(uint64_t t, float& ox, float& oy, float& oz) const
+    {
+        if (samples.empty()) return false;
+        const Sample* a = &samples.front();
+        const Sample* b = a;
+        for (const auto& s : samples)
+        {
+            b = &s;
+            if (s.t >= t) break;
+            a = &s;
+        }
+        float f = 1;
+        if (b->t > a->t && t < b->t) f = t <= a->t ? 0.0f : static_cast<float>(t - a->t) / static_cast<float>(b->t - a->t);
+        ox = a->x + (b->x - a->x) * f;
+        oy = a->y + (b->y - a->y) * f;
+        oz = a->z + (b->z - a->z) * f;
+        return true;
     }
 
     void Session::expire_cursors(uint64_t now)
@@ -377,7 +433,7 @@ namespace session
         for (auto it = m_cursors.begin(); it != m_cursors.end();)
         {
             auto& c = it->second;
-            if (!c.pressed && !c.trail.empty() && c.released_at && now - c.released_at > 600) c.trail.clear();
+            if (!c.pressed && !c.trail.empty() && c.released_at && now - c.released_at > 600 + kCursorDelayMs) c.clear_trail();
             if (now - c.updated > 5000 || !m_players.count(it->first)) it = m_cursors.erase(it);
             else ++it;
         }
