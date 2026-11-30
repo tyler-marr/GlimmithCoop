@@ -22,6 +22,7 @@
 #include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FText.hpp>
+#include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Property/FEnumProperty.hpp>
 #include <Unreal/Hooks/Hooks.hpp>
 #include <Unreal/NameTypes.hpp>
@@ -470,11 +471,32 @@ class GlimmithCoopNative : public CppUserModBase
         UObject* widget;  // the WBP_MenuButton
         UObject* holder;  // what sits in the column (our SizeBox wrapper, or the button)
         MenuAction action;
+        FWeakObjectPtr widget_weak;
+        FWeakObjectPtr holder_weak;
     };
     FName m_fn_menu_opened{};
     FName m_fn_menu_click{};
     UObject* m_menu_owner{nullptr};        // the escape menu our buttons live in
+    FWeakObjectPtr m_menu_owner_weak;
     std::vector<MenuButton> m_menu_buttons;
+
+    // The game frees the escape menu (and our buttons with it) when it is closed and garbage
+    // collected. Forget pointers that no longer point at a live object; using them crashed
+    // 0.9 when a lobby event arrived after the menu was gone.
+    bool menu_alive()
+    {
+        if (!m_menu_owner) return false;
+        bool ok = m_menu_owner_weak.Get() == m_menu_owner;
+        for (const auto& b : m_menu_buttons)
+            ok = ok && b.widget_weak.Get() == b.widget && b.holder_weak.Get() == b.holder;
+        if (!ok)
+        {
+            m_menu_buttons.clear();
+            m_menu_owner = nullptr;
+            m_menu_owner_weak = static_cast<UObject*>(nullptr);
+        }
+        return ok;
+    }
     bool m_invite_after_host{false};
     int m_menu_state{0}; // 0 none, 1 client, 2 host (last state the buttons were set for)
 
@@ -517,6 +539,8 @@ class GlimmithCoopNative : public CppUserModBase
     hook::Inline m_release_hook;
     hook::Inline m_undo_hook;
     hook::Inline m_redo_hook;
+    hook::Inline m_outline_hook;
+    hook::Inline m_flood_hook;
     actions::Recorder m_recorder;
     std::unique_ptr<session::Session> m_session;
 
@@ -543,6 +567,8 @@ class GlimmithCoopNative : public CppUserModBase
         m_bridge.stop();
         if (m_session) m_session->leave();
         game::g_recorder = nullptr;
+        hook::uninstall(m_flood_hook);
+        hook::uninstall(m_outline_hook);
         hook::uninstall(m_redo_hook);
         hook::uninstall(m_undo_hook);
         hook::uninstall(m_release_hook);
@@ -582,8 +608,16 @@ class GlimmithCoopNative : public CppUserModBase
             const bool hd = hook::install(m_redo_hook, game::g_base + game::kRvaGridRedo, game::kUndoRedoStolen,
                                           reinterpret_cast<void*>(&game::redo_detour));
             if (hd) game::g_redo_original = m_redo_hook.trampoline;
-            if (hooked && hp && hr && hu && hd) game::g_recorder = &m_recorder;
-            Output::send<LogLevel::Verbose>(STR("[GCoopN] hooks: cursor {} press {} release {} undo {} redo {}\n"), hooked, hp, hr, hu, hd);
+            // Middle click / OutlineRegion and FloodPaint don't go through press/release.
+            const bool ho = hook::install(m_outline_hook, game::g_base + game::kRvaOutlineRegion, game::kOutlineStolen,
+                                          reinterpret_cast<void*>(&game::outline_detour));
+            if (ho) game::g_outline_original = m_outline_hook.trampoline;
+            const bool hf = hook::install(m_flood_hook, game::g_base + game::kRvaFloodPaint, game::kFloodStolen,
+                                          reinterpret_cast<void*>(&game::flood_detour));
+            if (hf) game::g_flood_original = m_flood_hook.trampoline;
+            if (hooked && hp && hr && hu && hd && ho && hf) game::g_recorder = &m_recorder;
+            Output::send<LogLevel::Verbose>(STR("[GCoopN] hooks: cursor {} press {} release {} undo {} redo {} outline {} flood {}\n"), hooked, hp,
+                                            hr, hu, hd, ho, hf);
         }
 
         const CharType* names[] = {
@@ -965,6 +999,85 @@ class GlimmithCoopNative : public CppUserModBase
     }
 
     uint64_t m_last_done_ms{0};
+    // ---------------- colour wheel (palette) ----------------
+    // UPuzzleUIWidget.CustomPalette (TSet<int32> at +0x2D8) is the colour wheel's colours; the UI
+    // mirrors it into the grid (+0x298), whose auto colour picks from it. Players with different
+    // wheels get different glass colours from the same merge, so the wheel is synced as an
+    // ordered PALETTE action: the host's on entering a puzzle or when someone joins, and anyone's
+    // when they change it.
+    static constexpr size_t kUiCustomPalette = 0x2D8;
+    std::vector<int32_t> m_palette_last;
+    void* m_palette_grid{nullptr};
+    size_t m_palette_players{0};
+
+    static std::vector<int32_t> read_int_set(const void* set)
+    {
+        std::vector<int32_t> out;
+        const auto s = reinterpret_cast<uintptr_t>(set);
+        const auto data = game::read<uintptr_t>(s + 0x00);
+        const auto num = game::read<int32_t>(s + 0x08);
+        const auto secondary = game::read<uintptr_t>(s + 0x20);
+        const auto num_bits = game::read<int32_t>(s + 0x28);
+        if (!data || num <= 0 || num > 1024) return out;
+        const uintptr_t bits = secondary ? secondary : s + 0x10;
+        for (int32_t i = 0; i < num && i < num_bits; ++i)
+            if ((game::read<uint32_t>(bits + (i / 32) * 4) >> (i % 32)) & 1)
+                out.push_back(game::read<int32_t>(data + static_cast<uintptr_t>(i) * 12)); // TSetElement<int32>: value, hash next, hash index
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
+    void push_palette(const std::vector<int32_t>& colors, void* gw)
+    {
+        actions::Action a;
+        a.kind = actions::Action::Kind::Palette;
+        a.palette = colors;
+        a.depth_after = game::history_depth_of_widget(gw);
+        m_recorder.push(std::move(a));
+    }
+
+    void palette_tick()
+    {
+        auto* gw = current_grid_widget();
+        auto* ui = puzzle_ui();
+        if (!game::g_ok || !game::g_recorder || !gw || !ui || !current_cube() || !m_session->shared_board())
+        {
+            m_palette_grid = nullptr;
+            return;
+        }
+        auto colors = read_int_set(reinterpret_cast<uint8_t*>(ui) + kUiCustomPalette);
+        void* grid = game::read<void*>(reinterpret_cast<uintptr_t>(gw) + game::widget_off::kGrid);
+        if (grid != m_palette_grid || m_session->players().size() != m_palette_players)
+        {
+            m_palette_grid = grid;
+            m_palette_players = m_session->players().size();
+            m_palette_last = colors;
+            if (m_session->is_host()) push_palette(colors, gw);
+            return;
+        }
+        if (colors != m_palette_last)
+        {
+            m_palette_last = colors;
+            push_palette(colors, gw);
+        }
+    }
+
+    std::string apply_palette(const std::vector<int32_t>& target)
+    {
+        auto* ui = puzzle_ui();
+        if (!ui) return gcoop::json_error("no puzzle UI");
+        auto* set_fn = ui->GetFunctionByNameInChain(STR("BP_SetPaletteColor"));
+        if (!set_fn) return gcoop::json_error("missing BP_SetPaletteColor");
+        const auto current = read_int_set(reinterpret_cast<uint8_t*>(ui) + kUiCustomPalette);
+        for (int32_t c : current)
+            if (!std::binary_search(target.begin(), target.end(), c)) invoke(ui, set_fn, {std::to_string(c), "false"});
+        for (int32_t c : target)
+            if (!std::binary_search(current.begin(), current.end(), c)) invoke(ui, set_fn, {std::to_string(c), "true"});
+        if (auto* upd = ui->GetFunctionByNameInChain(STR("BPI_UpdatePalette"))) invoke(ui, upd, {});
+        m_palette_last = read_int_set(reinterpret_cast<uint8_t*>(ui) + kUiCustomPalette); // not an echo
+        return "{\"ok\":true}";
+    }
+
     void done_tick(uint64_t now)
     {
         if (!m_session || !m_session->active() || now - m_last_done_ms < 2000) return;
@@ -1069,7 +1182,7 @@ class GlimmithCoopNative : public CppUserModBase
     UObject* m_menu_in_viewport_owner{nullptr};
     bool menu_open()
     {
-        if (!m_menu_owner) return false;
+        if (!menu_alive()) return false;
         if (m_menu_in_viewport_owner != m_menu_owner)
         {
             m_menu_in_viewport_owner = m_menu_owner;
@@ -1134,6 +1247,7 @@ class GlimmithCoopNative : public CppUserModBase
         ensure_paint_hook();
         ensure_map_overlay();
         done_tick(now);
+        palette_tick();
         m_session->expire_cursors(now);
         if (now - m_last_cursor_ms < 50) return;
         const std::string payload = local_cursor_payload();
@@ -1346,6 +1460,7 @@ class GlimmithCoopNative : public CppUserModBase
     void inject_menu_buttons(UObject* escape)
     {
         if (!escape) return;
+        menu_alive();
         if (escape == m_menu_owner && !m_menu_buttons.empty())
         {
             update_menu_buttons();
@@ -1368,6 +1483,7 @@ class GlimmithCoopNative : public CppUserModBase
         }
         m_menu_buttons.clear();
         m_menu_owner = escape;
+        m_menu_owner_weak = escape;
         // The game's wrapper boxes around Resume (SizeBox fixes the size, ScaleBox fits the
         // button into it). Ours get copies of both so they match.
         UObject* tmpl_scale = call_obj(resume, STR("GetParent"));
@@ -1408,7 +1524,7 @@ class GlimmithCoopNative : public CppUserModBase
             if (holder != button) copy_slot(ptr_prop(tmpl_size, STR("Slot")), slot);
             else if (slot) // no wrapper: centre the button in the column
                 if (auto* fn = slot->GetFunctionByNameInChain(STR("SetHorizontalAlignment"))) invoke(slot, fn, {"2"}); // HAlign_Center
-            m_menu_buttons.push_back({button, holder, action});
+            m_menu_buttons.push_back({button, holder, action, FWeakObjectPtr(button), FWeakObjectPtr(holder)});
         }
         Output::send<LogLevel::Verbose>(STR("[GCoopN] menu: added {} co-op buttons\n"), m_menu_buttons.size());
         update_menu_buttons();
@@ -1421,6 +1537,7 @@ class GlimmithCoopNative : public CppUserModBase
         const bool active = m_session && m_session->active();
         const bool host = active && m_session->is_host();
         const bool steam = m_steam_ok && m_lobby;
+        if (!menu_alive()) return;
         for (const auto& b : m_menu_buttons)
         {
             bool show = false;
@@ -1727,12 +1844,24 @@ class GlimmithCoopNative : public CppUserModBase
     std::string apply_action(const actions::Action& a)
     {
         using K = actions::Action::Kind;
+        // Same auto-colour picks as the player who did it (see game::kGridColorSeed).
+        if (a.has_seed)
+            if (auto* gw = current_grid_widget()) game::set_color_seed(game::grid_of(gw), a.seed);
         if (a.kind == K::Gesture)
         {
             auto* gw = current_grid_widget();
             if (!gw) return gcoop::json_error("not in a puzzle");
             if (!game::replay_gesture(gw, a.points, a.color, a.mode, a.left)) return gcoop::json_error("replay unavailable");
             return "{\"ok\":true}";
+        }
+        if (a.kind == K::Palette) return apply_palette(a.palette);
+        if (a.kind == K::Outline || a.kind == K::Fill)
+        {
+            auto* gw = current_grid_widget();
+            if (!gw) return gcoop::json_error("not in a puzzle");
+            const bool ok = a.kind == K::Outline ? game::replay_outline(gw, a.cell_x, a.cell_y)
+                                                 : !a.points.empty() && game::replay_fill(gw, a.color, a.points[0].first, a.points[0].second);
+            return ok ? "{\"ok\":true}" : gcoop::json_error("replay unavailable");
         }
         const CharType* fn_name = a.kind == K::Undo      ? STR("BP_Undo")
                                   : a.kind == K::Redo    ? STR("BP_Redo")
@@ -1990,6 +2119,7 @@ class GlimmithCoopNative : public CppUserModBase
             if (a.empty()) return gcoop::json_error("usage: menu inject|show|hide|click <host|invite|leave>|list");
             auto* escape = UObjectGlobals::FindFirstOf(STR("WBP_EscapeMenu_C"));
             if (!escape) return gcoop::json_error("no escape menu yet");
+            menu_alive();
             if (a[0] == "inject") inject_menu_buttons(escape);
             else if (a[0] == "show")
             {
@@ -2129,6 +2259,33 @@ class GlimmithCoopNative : public CppUserModBase
             actions::Action act;
             if (!actions::Action::from_text(line, act)) return gcoop::json_error("cannot parse action");
             return apply_action(act);
+        });
+
+        m_bridge.add("inputaction", "<tertiary|outline|flood> <x> <y> -> run the UI's own handler for that input action at a grid point, as local input (tests)",
+                     [this](const Args& a) {
+                         if (a.size() != 3 || !game::g_ok) return gcoop::json_error("usage: inputaction <tertiary|outline|flood> <x> <y>");
+                         auto* ui = puzzle_ui();
+                         auto* gw = current_grid_widget();
+                         if (!ui || !gw) return gcoop::json_error("not in a puzzle");
+                         const uintptr_t rva = a[0] == "tertiary" ? 0xDC3D40 : a[0] == "outline" ? 0xDC8C40 : a[0] == "flood" ? 0xDAD2D0 : 0;
+                         if (!rva) return gcoop::json_error("unknown action");
+                         const bool was = game::g_simulate_local;
+                         game::g_simulate_local = true;
+                         game::g_override_widget = gw;
+                         game::g_override_x = std::stof(a[1]);
+                         game::g_override_y = std::stof(a[2]);
+                         reinterpret_cast<void(__fastcall*)(void*)>(game::g_base + rva)(ui);
+                         game::g_override_widget = nullptr;
+                         game::g_simulate_local = was;
+                         return std::string("{\"ok\":true}");
+                     });
+
+        m_bridge.add("palette", "-> the colour wheel's colours (UI CustomPalette)", [this](const Args&) {
+            auto* ui = puzzle_ui();
+            if (!ui) return gcoop::json_error("no puzzle UI");
+            std::string s;
+            for (int32_t c : read_int_set(reinterpret_cast<uint8_t*>(ui) + kUiCustomPalette)) s += (s.empty() ? "" : ",") + std::to_string(c);
+            return "{\"ok\":true,\"palette\":\"" + s + "\"}";
         });
 
         m_bridge.add("simlocal", "<on|off> -> treat replayed input as local (tests capture)", [](const Args& a) {

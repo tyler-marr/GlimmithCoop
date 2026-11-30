@@ -310,3 +310,28 @@ game thread. Old Lua probe disabled (enabled.txt removed). Save backup taken bef
   so use it only when nobody is using the PC (run-t8 still does, because it parks the mouse).
 - New bridge commands: `getprop <obj> <props...>` (raw values), `notice`. The `puzzles` listing is
   still capped at 60 per filter.
+
+## Build 0.9.1 (2026-11-30): desync fixes from the first real session, menu crash
+First Steam session with Logan on 0.9 showed 289 desyncs on 0791. Causes found and fixed:
+- **Auto colour is seeded per grid.** 0xDC9A10 (called by press 0xDC41BF, release 0xDC4672/
+  0xDC4885, FloodPaint, and 0xDC9850) adds a constant (0.618) to the float at UPuzzleGrid +0x28
+  and uses the fraction to pick a colour. Each machine's value differs, so a tap/fill with colour
+  0 or -1 painted different colours. Gestures, OUTLINE and FILL now carry the local player's
+  value before the action (`s<hex>`), and replays set it first. Merge drags were deterministic.
+- **Middle click / OutlineRegion / FloodPaint weren't captured.** Found from the UI input
+  bindings at 0xDA4F40.. (FName strings in .rdata): PrimaryClick 0xDC4970/0xDC4A90,
+  SecondaryClick 0xDC65B0/0xDC66A0, TertiaryClick 0xDC3D40, OutlineRegion 0xDC8C40, FloodPaint
+  0xDAD2D0, AreaCounter 0xDE2890/0xDB7BC0, Undo 0xDC74E0/0xDC7710, Redo 0xDC6300/0xDC6520,
+  Restart 0xD92220. Tertiary and OutlineRegion call OutlineRegion(grid, widget+0x408 cell)
+  0xDC88E0; FloodPaint calls 0xDAD0C0(gridWidget, colour). Both hooked -> OUTLINE / FILL actions.
+- **Colour wheel.** UPuzzleUIWidget.CustomPalette (TSet<int32> +0x2D8, 12-byte elements) is the
+  wheel; BP_SetPaletteColor(c, include) (native 0xD92630) mirrors it into UPuzzleGrid +0x298,
+  which auto colour draws from. Synced as `PALETTE c,c,..`: the host's on entering a puzzle and
+  when the player count changes, anyone's when it changes (polled each tick).
+- **Remote replays moved the local cursor.** Replay wrote the widget's cursor fields
+  (+0x374..+0x393) and left them; now saved and restored around every replay.
+- **Crash joining (0.9):** update_menu_buttons touched freed menu widgets from a Steam lobby
+  callback (crash dump resolved with dbghelp against GlimmithCoopNative.pdb). Buttons are now
+  checked through FWeakObjectPtr before use.
+- Protocol 4 / 0.9.1. tools/tests/run-t13.ps1 covers outline, fill, auto-colour taps, cursor and
+  palette (ALL PASS); t9, t10, t11 re-run and pass. Bridge: `inputaction`, `palette`.

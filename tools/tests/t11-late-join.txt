@@ -1,9 +1,12 @@
-# Test 11: late join. The game hosts in 0763 and has already made a move (seq 1) when this
-# guest joins: it must get ENTER at seq 1 with the current board, and its own move gets seq 2.
-expect ^WELCOME 1 \S+ \d+ 1 0\.9$ 4000
-expect ^ENTER \d+ 1 AGeri/Puzzles/Zone2/3-all-regions-same/0763\.puz \S+$ 4000
+# Test 11: late join. The game hosts in 0763 and has made a move (and sent its colour wheel)
+# before this guest joins: it must get ENTER with the current board, then the host's colour wheel
+# for the new player, and its own move gets ordered. (Seq numbers depend on when the host's
+# palette tick runs, so they aren't checked.)
+expect ^WELCOME 1 \S+ \d+ \d+ 0\.9\.1$ 4000
+expect ^ENTER \d+ \d+ AGeri/Puzzles/Zone2/3-all-regions-same/0763\.puz \S+$ 4000
+expect ^ORDER \d+ \d+ 0 \d+ PALETTE 4000
 submit G 1 5 1 6.500,12.500 6.750,12.500 7.000,12.500 7.250,12.500 7.500,12.500 7.750,12.500 8.000,12.500 8.250,12.500 8.500,12.500
-expect ^ORDER \d+ 2 1 1 G 4000
+expect ^ORDER \d+ \d+ 1 1 G 4000
 wait 1500
 send BYE
 wait 500

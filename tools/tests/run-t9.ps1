@@ -43,7 +43,7 @@ powershell -ExecutionPolicy Bypass -File "$tools\gameshot.ps1" "$OutDir\t9c.png"
 $results += Finish $j "c old host"
 
 # d) the game joins a host with another version string (same protocol)
-$j = Peer host 27734 "t9d-newer-host.txt" @("-Version", "0.9.1")
+$j = Peer host 27734 "t9d-newer-host.txt" @("-Version", "0.9.2")
 Start-Sleep -Milliseconds 1200
 Bridge @("net", "join-dev", "27734") | Out-Null
 Start-Sleep -Milliseconds 1500
