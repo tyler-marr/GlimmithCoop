@@ -355,3 +355,17 @@ First Steam session with Logan on 0.9 showed 289 desyncs on 0791. Causes found a
   - Restart: the new DLL loads and the leftover is removed.
   - Against real GitHub on 0.9.1: up to date.
 - Bridge: `update [check [url] | install | menu]`, and `menu click update`.
+
+## Stale picture after a board copy (2026-11-30, 0.9.2 with Logan)
+- Symptom: a guest following into 0675 (locked on their save) saw an almost empty board. Its
+  grid arrays matched the host exactly (so no DESYNC); only the picture was old.
+- Cause: refresh 0xDAC4B0 only notifies the visuals (delegate at grid +0x690) about the edits
+  queued in the grid's change lists (+0x320..+0x360; counts at +0x330/+0x340/+0x350/+0x360).
+  Writing the arrays directly queues nothing, so the notification was skipped. The byte at
+  grid +0x368 makes it broadcast a full rebuild (delegate +0x678) instead. The game's whole-board
+  loads (0xDD0F05, 0xDF42E5) set it from an argument right before calling the refresh.
+- Fix: game::full_refresh sets +0x368 = 1, refreshes, then restores it. It's used for every
+  snapshot load and by grid-snap. Verified live: rejoining Logan's lobby redrew 0675 to match his
+  screenshot. t9, t10, t11 and t13 pass. Bridge: `redraw`, and `grid-snap load <n> partial` for
+  the old behaviour.
+- Earlier tests missed it: they compared grid arrays, never the picture.
