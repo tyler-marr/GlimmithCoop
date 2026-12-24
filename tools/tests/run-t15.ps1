@@ -2,19 +2,20 @@
 # other player's crossing stroke arrives; afterwards the game's board must equal both strokes
 # applied one after the other in the host's order (which is what every other player gets).
 #   run-t15.ps1 [-Defer on|off]   (off = the 0.9.4 behaviour, expected to FAIL)
-param([string]$Defer = "on", [string]$Puzzle = "0763")
+param([string]$Defer = "on", [string]$Puzzle = "0763", [double]$Dy = 0)   # -Dy shifts the strokes to fit smaller boards
 $tools = Split-Path $PSScriptRoot
 $g = "$tools\gcoop.ps1"
 function Bridge([string[]]$cmd) { (& $g @cmd -Raw) | ConvertFrom-Json }
 function Snap { $s = Bridge @("state"); "$($s.edges_h -join ',')|$($s.edges_v -join ',')|$($s.cells -join ',')" }
 function Orders($log) { @($log | ForEach-Object { if ($_ -match '(<<|>>) ORDER \d+ \d+ \d+ \d+ (G .*)$') { $Matches[2] } }) }
-$other = "G 0 6 1 8.500,11.500 8.500,12.000 8.500,12.500 8.500,13.000 8.500,13.500"   # vertical, colour 6
+$row = "{0:0.0}" -f (12.5 + $Dy)
+$other = "G 0 6 1 " + ((11.5, 12.0, 12.5, 13.0, 13.5 | ForEach-Object { "8.500,{0:0.000}" -f ($_ + $Dy) }) -join " ")   # vertical, colour 6
 function HoldStroke {   # horizontal, colour 5, crossing the other stroke at 8.5,12.5; the other one arrives mid-hold
     Bridge @("simlocal", "on") | Out-Null
-    Bridge @("hold", "6.5", "12.5", "0", "5", "1") | Out-Null
-    Bridge @("hold", "move", "7.5", "12.5") | Out-Null
+    Bridge @("hold", "6.5", $row, "0", "5", "1") | Out-Null
+    Bridge @("hold", "move", "7.5", $row) | Out-Null
     Start-Sleep -Milliseconds 2500
-    foreach ($x in "8.0", "8.5", "9.0", "9.5") { Bridge @("hold", "move", $x, "12.5") | Out-Null }
+    foreach ($x in "8.0", "8.5", "9.0", "9.5") { Bridge @("hold", "move", $x, $row) | Out-Null }
     Bridge @("hold", "release") | Out-Null
     Bridge @("simlocal", "off") | Out-Null
 }

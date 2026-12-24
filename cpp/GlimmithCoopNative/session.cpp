@@ -164,8 +164,17 @@ namespace session
             ++m_stats.remote_applied;
         }
         ++m_seq;
+        // A hash for every seq, so every guest HASH can be compared (recording once per tick
+        // missed most of them when several moves landed in one tick, and drift went unnoticed).
+        if (!m_skip_hash)
+        {
+            m_hash_at[m_seq] = m_game.board_hash();
+            while (m_hash_at.size() > 256) m_hash_at.erase(m_hash_at.begin());
+        }
+        const std::string text = a.to_text();
+        if (m_game.log) m_game.log("order " + std::to_string(m_epoch) + "/" + std::to_string(m_seq) + " p" + std::to_string(player_id) + " " + text.substr(0, 120));
         broadcast("ORDER " + std::to_string(m_epoch) + " " + std::to_string(m_seq) + " " + std::to_string(player_id) + " " +
-                  std::to_string(cseq) + " " + a.to_text());
+                  std::to_string(cseq) + " " + text);
     }
 
     void Session::on_local_enter(const std::string& puzzle)
@@ -214,6 +223,10 @@ namespace session
 
     void Session::client_on_order(int seq, int player_id, int cseq, const actions::Action& a)
     {
+        if (m_game.log)
+            m_game.log("order " + std::to_string(m_epoch) + "/" + std::to_string(seq) + " p" + std::to_string(player_id) + " " +
+                       (player_id == m_my_id ? std::string("(mine, cseq ") + std::to_string(cseq) + ")" : a.to_text().substr(0, 120)) +
+                       " pending=" + std::to_string(m_pending.size()) + " depth=" + std::to_string(m_game.depth()));
         if (seq != m_seq + 1) note("warning: sequence gap " + std::to_string(m_seq) + " -> " + std::to_string(seq));
         m_seq = seq;
 
@@ -285,7 +298,7 @@ namespace session
         else if (!m_game.open_puzzle(m_target_puzzle))
         {
             note("puzzle not found on this map: " + m_target_puzzle);
-            notice("The host's puzzle isn't on your map (different game version?).");
+            notice("Can't follow the host: load the same campaign (base game or DLC).");
             m_follow = Follow::Idle;
         }
     }
@@ -722,11 +735,14 @@ namespace session
         // 1. Local actions (already applied by the game).
         if (m_transport->is_host())
         {
-            for (auto& a : local)
+            for (size_t i = 0; i < local.size(); ++i)
             {
-                host_order(0, 0, a, false);
+                // The board already has all of this tick's local moves: only the last seq's hash is right.
+                m_skip_hash = i + 1 < local.size();
+                host_order(0, 0, local[i], false);
                 ++m_stats.local_sent;
             }
+            m_skip_hash = false;
         }
         else
         {

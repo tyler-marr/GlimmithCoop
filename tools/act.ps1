@@ -31,6 +31,6 @@ for ($i = 0; $i -lt [Math]::Min($before.cells.Count, $after.cells.Count); $i++) 
     }
 }
 $rc = 0; for ($i = 0; $i -lt $before.regions.Count; $i++) { if ($before.regions[$i] -ne $after.regions[$i]) { $rc++ } }
-"  regions changed: $rc cells; moves $($before.move_counter) -> $($after.move_counter); undo $($before.undo_count) -> $($after.undo_count); cursor $($after.cursor) mouse $($after.mouse_state)"
+"  regions changed: $rc cells; undo $($before.undo_count) -> $($after.undo_count); cursor $($after.cursor) mouse $($after.mouse_state)"
 $ev = ((& $g events $ev0 -Raw) | ConvertFrom-Json).events
 if ($ev) { "  events: $($ev -join ', ')" }

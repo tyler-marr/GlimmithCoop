@@ -4,7 +4,7 @@ param([string]$OutDir = $env:TEMP, [string]$Filter = "Zone1/", [string]$Extra = 
 $tools = Split-Path $PSScriptRoot
 $g = "$tools\gcoop.ps1"
 function Bridge([string[]]$cmd) { (& $g @cmd -Raw) | ConvertFrom-Json }
-$stems = (Bridge @("puzzles", $Filter)).puzzles | ForEach-Object { (($_ -split ' @ ')[0] -split '/')[-1] -replace '\.puz$', '' }
+$stems = @((Bridge @("puzzles", $Filter)).puzzles | ForEach-Object { (($_ -split ' @ ')[0] -split '/')[-1] -replace '\.puz$', '' })
 if ($Extra) { $stems += $Extra -split ',' }
 $script = "$env:TEMP\t12-run.txt"
 (Get-Content "$PSScriptRoot\t12-badges.txt") -replace "GUESTLIST", ($stems -join ',') | Set-Content $script

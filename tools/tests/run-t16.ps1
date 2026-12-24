@@ -1,6 +1,6 @@
 ﻿# Test 16 driver: self-heal. The game is a guest; the fake host reports a DESYNC, the game must ask
 # for the host's board (SYNC) and load the fresh copy it gets back.
-param([string]$Puzzle = "0763")
+param([string]$Puzzle = "0763", [double]$Dy = 0)
 $tools = Split-Path $PSScriptRoot
 $g = "$tools\gcoop.ps1"
 function Bridge([string[]]$cmd) { (& $g @cmd -Raw) | ConvertFrom-Json }
@@ -11,8 +11,9 @@ Bridge @("grid-snap", "save", "t16") | Out-Null
 $path = (Bridge @("state")).puzzle
 $snap0 = (Bridge @("board-snap")).snapshot
 $b0 = Snap
+$row = "{0:0.000}" -f (12.5 + $Dy)
 # the host's "real" board: the same puzzle with a stroke on it
-Bridge @("apply", "G", "0", "6", "1", "6.500,12.500", "7.500,12.500", "8.500,12.500") | Out-Null
+Bridge @("apply", "G", "0", "6", "1", "6.500,$row", "7.500,$row", "8.500,$row") | Out-Null
 $snap1 = (Bridge @("board-snap")).snapshot
 $b1 = Snap
 Bridge @("grid-snap", "load", "t16") | Out-Null
