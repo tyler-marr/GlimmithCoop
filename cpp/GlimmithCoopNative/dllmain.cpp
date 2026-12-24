@@ -44,7 +44,7 @@ using namespace RC::Unreal;
 
 namespace
 {
-    constexpr size_t kGridObjectSize = 0x7C0;    // UPuzzleGrid
+    constexpr size_t kGridObjectSize = 0xBD8;    // UPuzzleGrid
     constexpr size_t kWidgetObjectSize = 0x4B0;  // WBP_PuzzleGrid_C
     constexpr size_t kCubePuzzleDirectory = 0x308;
     constexpr size_t kCubePuzzleFile = 0x318;
@@ -1005,7 +1005,7 @@ class GlimmithCoopNative : public CppUserModBase
     uint64_t m_last_done_ms{0};
     // ---------------- colour wheel (palette) ----------------
     // UPuzzleUIWidget.CustomPalette (TSet<int32> at +0x2D8) is the colour wheel's colours; the UI
-    // mirrors it into the grid (+0x298), whose auto colour picks from it. Players with different
+    // mirrors it into the grid, whose auto colour picks from it. Players with different
     // wheels get different glass colours from the same merge, so the wheel is synced as an
     // ordered PALETTE action: the host's on entering a puzzle or when someone joins, and anyone's
     // when they change it.
@@ -2048,7 +2048,6 @@ class GlimmithCoopNative : public CppUserModBase
             out += ",\"cell_stride\":" + std::to_string(stride_of(grid, game::grid_off::kCellColors));
             out += ",\"h_stride\":" + std::to_string(stride_of(grid, game::grid_off::kEdgesH));
             out += ",\"v_stride\":" + std::to_string(stride_of(grid, game::grid_off::kEdgesV));
-            out += ",\"move_counter\":" + std::to_string(game::read<int32_t>(g + game::grid_off::kMoveCounter));
             out += ",\"undo_count\":" + std::to_string(game::read<int32_t>(g + game::grid_off::kUndoStack + 8));
             if (auto* w = current_grid_widget())
             {
@@ -2223,16 +2222,9 @@ class GlimmithCoopNative : public CppUserModBase
             return done ? std::string("{\"ok\":true}") : gcoop::json_error(err);
         });
 
-        m_bridge.add("redraw", "-> rebuild the open puzzle's visuals from its board data (full refresh)", [](const Args&) {
-            auto* grid = current_grid();
-            if (!grid || !game::g_ok) return gcoop::json_error("not in a puzzle");
-            game::full_refresh(grid);
-            return std::string("{\"ok\":true}");
-        });
-
-        m_bridge.add("grid-snap", "save <name> | load <name> [norefresh|partial|dd44a0] -> copy board arrays out of / into the live grid (tests)",
+        m_bridge.add("grid-snap", "save <name> | load <name> [norefresh] -> copy board arrays out of / into the live grid (tests)",
                      [this](const Args& a) {
-                         if (a.size() < 2) return gcoop::json_error("usage: grid-snap save|load <name> [norefresh|dd44a0]");
+                         if (a.size() < 2) return gcoop::json_error("usage: grid-snap save|load <name> [norefresh]");
                          auto* grid = current_grid();
                          if (!grid) return gcoop::json_error("not in a puzzle");
                          const size_t offs[] = {game::grid_off::kEdgesH, game::grid_off::kEdgesV, game::grid_off::kCellColors,
@@ -2257,15 +2249,17 @@ class GlimmithCoopNative : public CppUserModBase
                          if (it == m_snaps.end()) return gcoop::json_error("no snapshot " + a[1]);
                          for (int i = 0; i < 4; ++i)
                          {
-                             const auto data = game::read<uintptr_t>(g + offs[i]);
                              const auto num = game::read<int32_t>(g + offs[i] + 8);
                              if (static_cast<size_t>(num) * elem[i] != it->second[i].size()) return gcoop::json_error("size mismatch");
-                             std::memcpy(reinterpret_cast<void*>(data), it->second[i].data(), it->second[i].size());
                          }
                          const std::string mode = a.size() > 2 ? a[2] : "";
-                         if (mode == "dd44a0") reinterpret_cast<void(__fastcall*)(void*)>(game::g_base + 0xDD44A0)(grid);
-                         if (mode == "partial") reinterpret_cast<void(__fastcall*)(void*)>(game::g_base + 0xDAC4B0)(grid);
-                         else if (mode != "norefresh") game::full_refresh(grid);
+                         const uint8_t* src[4];
+                         for (int i = 0; i < 4; ++i) src[i] = it->second[i].data();
+                         if (mode != "norefresh") game::set_board(grid, src);
+                         else
+                             for (int i = 0; i < 4; ++i)
+                                 std::memcpy(reinterpret_cast<void*>(game::read<uintptr_t>(g + offs[i])), src[i], it->second[i].size());
+                         if (mode != "norefresh") game::refresh(grid);
                          return std::string("{\"ok\":true}");
                      });
 
@@ -2421,13 +2415,13 @@ class GlimmithCoopNative : public CppUserModBase
             return apply_action(act);
         });
 
-        m_bridge.add("inputaction", "<tertiary|outline|flood> <x> <y> -> run the UI's own handler for that input action at a grid point, as local input (tests)",
+        m_bridge.add("inputaction", "<tertiary|flood> <x> <y> -> run the UI's own handler for that input action at a grid point, as local input (tests)",
                      [this](const Args& a) {
-                         if (a.size() != 3 || !game::g_ok) return gcoop::json_error("usage: inputaction <tertiary|outline|flood> <x> <y>");
+                         if (a.size() != 3 || !game::g_ok) return gcoop::json_error("usage: inputaction <tertiary|flood> <x> <y>");
                          auto* ui = puzzle_ui();
                          auto* gw = current_grid_widget();
                          if (!ui || !gw) return gcoop::json_error("not in a puzzle");
-                         const uintptr_t rva = a[0] == "tertiary" ? 0xDC3D40 : a[0] == "outline" ? 0xDC8C40 : a[0] == "flood" ? 0xDAD2D0 : 0;
+                         const uintptr_t rva = a[0] == "tertiary" ? game::kRvaUiTertiaryClick : a[0] == "flood" ? game::kRvaUiFloodPaint : 0;
                          if (!rva) return gcoop::json_error("unknown action");
                          const bool was = game::g_simulate_local;
                          game::g_simulate_local = true;

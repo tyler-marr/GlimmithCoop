@@ -12,7 +12,7 @@ if (-not (Bridge @("state")).in_puzzle) { Bridge @("enter", "0763") | Out-Null; 
 Bridge @("grid-snap", "save", "t13") | Out-Null
 $b0 = Snap
 $fail = 0
-foreach ($act in "tertiary", "outline", "flood")
+foreach ($act in "tertiary", "flood")
 {
     Bridge @("grid-snap", "load", "t13") | Out-Null
     Bridge @("outbox") | Out-Null

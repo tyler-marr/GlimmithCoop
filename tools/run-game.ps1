@@ -2,11 +2,13 @@
 # load a save from the main menu, and wait until the map is ready.
 #   run-game.ps1                 # deploy + launch + load SaveFile1
 #   run-game.ps1 -Quit           # quit a running game through the bridge
+#   run-game.ps1 -Dlc -SaveSlot SaveFile3   # the DLC campaign (it has its own three slots)
 #   run-game.ps1 -NoLoad         # stop at the main menu
 param(
     [string]$SaveSlot = "SaveFile1",
     [switch]$NoLoad,
     [switch]$Quit,
+    [switch]$Dlc,
     [int]$TimeoutSec = 180
 )
 $ErrorActionPreference = "Stop"
@@ -47,7 +49,9 @@ $slotButtons = @{
 }
 $slot = [int]($SaveSlot -replace '\D', '')
 if (-not $slotButtons.ContainsKey($slot)) { throw "unknown save slot $SaveSlot" }
-Bridge @("call", "MainMenu", "BndEvt__WBP_MainMenu_PlayButton_K2Node_ComponentBoundEvent_4_OnButtonClickedEvent__DelegateSignature") | Out-Null
+$play = if ($Dlc) { "BndEvt__WBP_MainMenu_PlayDLCButton_K2Node_ComponentBoundEvent_21_OnClicked__DelegateSignature" }
+        else { "BndEvt__WBP_MainMenu_PlayButton_K2Node_ComponentBoundEvent_4_OnButtonClickedEvent__DelegateSignature" }
+Bridge @("call", "MainMenu", $play) | Out-Null
 Start-Sleep -Seconds 2
 Bridge @("call", "MainMenu", $slotButtons[$slot]) | Out-Null
 # The menu scene has a map camera too, so wait for puzzle cubes instead.

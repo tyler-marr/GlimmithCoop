@@ -1,6 +1,6 @@
 #pragma once
 // Native game functions and memory layout of The Artisan of Glimmith
-// (Geri-Win64-Shipping.exe built 2026-09-30). RVAs and offsets come from disassembly and
+// (Steam build 27636403, 2026-12-24: the DLC / puzzle editor update). RVAs and offsets come from disassembly and
 // memory probes; see NOTES.md. Every function is checked against its first bytes before
 // use, so a game update disables native calls instead of crashing.
 
@@ -19,16 +19,20 @@ namespace game
     // ---- UPuzzleGrid field offsets ----
     namespace grid_off
     {
-        constexpr size_t kEdgesH = 0xB0;        // TArray<uint8 EEdgeState>, horizontal edges
-        constexpr size_t kEdgesHStride = 0xC4;  // int32 row stride for horizontal edges
-        constexpr size_t kEdgesV = 0xC8;        // TArray<uint8 EEdgeState>, vertical edges
-        constexpr size_t kEdgesVStride = 0xDC;  // int32 row stride for vertical edges
-        constexpr size_t kCellColors = 0x80;    // TArray<int32>
-        constexpr size_t kCellRegions = 0x98;   // TArray<int32> region/component id per cell
-        constexpr size_t kCellMask = 0x68;      // TArray<uint8>? cells inside the puzzle shape
-        constexpr size_t kMoveCounter = 0x1A8;  // int32, bumped on each edge change
-        constexpr size_t kUndoStack = 0x328;    // TArray of 0x28-byte entries
-        constexpr size_t kActive = 0x318;       // uint8, 0 = grid inactive (natives bail)
+        constexpr size_t kEdgesH = 0x110;       // TArray<uint8 EEdgeState>, horizontal edges
+        constexpr size_t kEdgesHStride = 0x124; // int32 row stride for horizontal edges
+        constexpr size_t kEdgesV = 0x128;       // TArray<uint8 EEdgeState>, vertical edges
+        constexpr size_t kEdgesVStride = 0x13C; // int32 row stride for vertical edges
+        constexpr size_t kCellColors = 0xE0;    // TArray<int32>
+        constexpr size_t kCellColorsStride = 0xF4;
+        constexpr size_t kCellRegions = 0xF8;   // TArray<int32> region/component id per cell
+        constexpr size_t kCellRegionsStride = 0x10C;
+        constexpr size_t kCellMask = 0x70;      // TArray<uint8>? cells inside the puzzle shape
+        // Part of the puzzle's definition, only changed in the puzzle editor, so not synced:
+        // +0x88 shaded cells (TArray<bool>), +0xA0 cross connections (TArray<bool>, per vertex).
+        constexpr size_t kUndoStack = 0x3F0;    // TArray of 0x28-byte entries (edge changes of the current move)
+        constexpr size_t kActive = 0x3E0;       // uint8, 0 = grid inactive (natives bail)
+        constexpr size_t kGridWidget = 0xBD0;   // UPuzzleGridWidget* showing this grid
     } // namespace grid_off
 
     // ---- UPuzzleGridWidget field offsets ----
@@ -38,11 +42,12 @@ namespace game
         constexpr size_t kCursorX = 0x38C;      // float, cursor position in grid space
         constexpr size_t kCursorY = 0x390;      // float
         constexpr size_t kMouseState = 0x3CC;   // uint8 EMouseState
+        constexpr size_t kEditMode = 0x430;     // bool, true in the puzzle editor
     } // namespace widget_off
 
     struct FEdgeCoordinate
     {
-        const void* vtbl;  // slot 3 = IsInBounds(grid+0x38)
+        const void* vtbl;  // slot 4 = IsInBounds(grid+0x38)
         int32_t X;
         int32_t Y;
         uint8_t Type;      // 0 horizontal, 1 vertical, 0xFF none
@@ -59,51 +64,59 @@ namespace game
     } // namespace ui_off
 
     // ---- RVAs ----
-    constexpr uintptr_t kRvaPlaceBorder = 0xDE0110;
-    constexpr uintptr_t kRvaGetEdgeState = 0xDB2A80;
-    constexpr uintptr_t kRvaEdgeVtbl = 0x37C7338;
-    constexpr uintptr_t kRvaEdgeInBounds = 0xDBC680;
+    constexpr uintptr_t kRvaPlaceBorder = 0xE04A10;
+    constexpr uintptr_t kRvaGetEdgeState = 0xDC9A30;
+    constexpr uintptr_t kRvaEdgeVtbl = 0x37FB630;
+    constexpr uintptr_t kRvaEdgeInBounds = 0xDD6A30;
+    // Setters behind every board change: write one value and queue it for redrawing.
+    constexpr uintptr_t kRvaSetEdge = 0xE05320;       // (grid, edge, uint8 state, int32 draw order)
+    constexpr uintptr_t kRvaSetCellColor = 0xE04AA0;  // (grid, cell, int32)
+    constexpr uintptr_t kRvaSetCellRegion = 0xE04BD0; // (grid, cell, int32)
+    constexpr uintptr_t kRvaCellVtbl = 0x37FB5E0;
     // Grid widget pointer press/release, as called by the UI's left-mouse handlers
-    // (0xDC4970 / 0xDC4A90): Press(gridWidget, bool pressed, int32 color, uint8 inputMode),
+    // (0xDDFFD0 / 0xDE00F0): Press(gridWidget, bool pressed, int32 color, uint8 inputMode),
     // Release(gridWidget, bool pressed). Both first refresh the cursor from the real mouse
-    // (0xDC71A0), which only recomputes the grid-space cursor if the mouse moved.
-    constexpr uintptr_t kRvaPointerPress = 0xDC3DA0;
-    constexpr uintptr_t kRvaPointerRelease = 0xDC4260;
-    // One input "frame" for the grid widget: refresh cursor (0xDFA1E0), pick hovered element,
-    // run the mouse state machine (0xDB6930/0xDB6964).
-    constexpr uintptr_t kRvaInputFrame = 0xDC71A0;
+    // (0xDE4C50), which only recomputes the grid-space cursor if the mouse moved.
+    constexpr uintptr_t kRvaPointerPress = 0xDDF2E0;
+    constexpr uintptr_t kRvaPointerRelease = 0xDDF870;
+    // One input "frame" for the grid widget: refresh cursor (0xE2A7E0), pick hovered element,
+    // run the mouse state machine (0xDCEE00).
+    constexpr uintptr_t kRvaInputFrame = 0xDE4C50;
     // Mouse -> grid-space cursor. Shifts history (+0x37C..+0x38B -> +0x374) and writes the
     // cursor to +0x384/+0x388 and +0x38C/+0x390. Hooked so replay can supply the position.
-    constexpr uintptr_t kRvaCursorUpdate = 0xDFA1E0;
+    constexpr uintptr_t kRvaCursorUpdate = 0xE2A7E0;
     constexpr size_t kCursorUpdateStolen = 15; // push rbx; sub rsp,0C0h; mov rax,[rcx]; mov rbx,rcx
-    constexpr size_t kPressStolen = 17;        // mov [rsp+18h],rbx; push rbp,rsi,rdi,r12,r15; lea rbp,[rsp-37h]
+    constexpr size_t kPressStolen = 17;        // mov [rsp+18h],rbx; push rbp,rsi,rdi,r14,r15; lea rbp,[rsp-37h]
     constexpr size_t kReleaseStolen = 19;      // push rbp,rbx,rsi,rdi,r15; lea rbp,[rsp-50h]; sub rsp,150h
-    // UPuzzleGrid::Undo / Redo (UPuzzleUIWidget::BP_Undo/BP_Redo at 0xD92920/0xD92140 just
-    // forward PuzzleGrid at +0x368 here). One time-ordered history across board moves and
-    // drawing strokes. Both start: mov rax,rsp; push r12; sub rsp,90h; mov [rax-10h],rbx.
-    constexpr uintptr_t kRvaGridUndo = 0xDF3FF0;
-    constexpr uintptr_t kRvaGridRedo = 0xDD0C10;
-    constexpr size_t kUndoRedoStolen = 16;
+    // UPuzzleGrid::Undo / Redo (UPuzzleUIWidget::BP_Undo/BP_Redo at 0xD98720/0xD97EF0 just
+    // forward PuzzleGrid at +0x370 here). One time-ordered history across board moves and
+    // drawing strokes. Both start: mov rax,rsp; push rdi; sub rsp,0A0h; mov [rax-10h],rbx.
+    constexpr uintptr_t kRvaGridUndo = 0xE22DB0;
+    constexpr uintptr_t kRvaGridRedo = 0xDF0870;
+    constexpr size_t kUndoRedoStolen = 15;
     // UPuzzleGrid refresh: rebuilds derived region data and visuals from the board arrays. Called
     // at the end of every move and of undo. Writing the four board arrays (edges H, edges V, cell
     // colours, region ids) and calling this reproduces a board exactly (verified 2026-11-29).
-    constexpr uintptr_t kRvaGridRefresh = 0xDAC4B0;
+    constexpr uintptr_t kRvaGridRefresh = 0xDBF3F0;
     // APuzzleCube "enter": opens the puzzle (sets GeriMapCamera.PuzzleActor, shows the UI). Takes
-    // only the cube. Returns without doing anything if the cube's unlocked byte (+0x4F8) is 0.
+    // only the cube. Returns without doing anything if the cube's unlocked byte (+0x588) is 0.
     // Found 2026-11-29 from writes to GeriMapCamera+0x4C0.
-    constexpr uintptr_t kRvaCubeEnter = 0xDB6040;
-    constexpr size_t kCubeUnlocked = 0x4F8;
-    // Found 2026-11-30 from the UI's input bindings (0xDA4F40..): TertiaryClick (middle mouse,
-    // 0xDC3D40) and OutlineRegion (0xDC8C40) both run an input frame and, when the mouse is idle,
-    // call OutlineRegion(grid, cell under cursor = widget+0x408) = border around that shape.
-    // FloodPaint (0xDAD2D0) calls FloodPaint(gridWidget, selected colour), which runs its own
+    constexpr uintptr_t kRvaCubeEnter = 0xDCE510;
+    constexpr size_t kCubeUnlocked = 0x588;
+    // Found from the UI's input bindings (0xDB6BB0): TertiaryClick (middle mouse, 0xDE67B0)
+    // runs an input frame and, when the mouse is idle and not in the puzzle editor, calls
+    // OutlineRegion(grid, cell under cursor = widget+0x408) = border around that shape.
+    // FloodPaint (0xDC01A0) calls FloodPaint(gridWidget, selected colour), which runs its own
     // input frame and fills at the cursor.
-    constexpr uintptr_t kRvaOutlineRegion = 0xDC88E0;
-    constexpr size_t kOutlineStolen = 19; // push rbp,rbx,rdi; lea rbp,[rsp-180h]; sub rsp,280h
-    constexpr uintptr_t kRvaFloodPaint = 0xDAD0C0;
-    constexpr size_t kFloodStolen = 16;   // push rbp,rbx,rdi; lea rbp,[rsp-47h]; sub rsp,0A0h
+    constexpr uintptr_t kRvaOutlineRegion = 0xDE6490;
+    constexpr size_t kOutlineStolen = 19; // push rbp,rbx,rdi; lea rbp,[rsp-1F0h]; sub rsp,2F0h
+    constexpr uintptr_t kRvaFloodPaint = 0xDBFF80;
+    constexpr size_t kFloodStolen = 16;   // push rbp,rbx,rsi; lea rbp,[rsp-47h]; sub rsp,0A0h
     constexpr size_t kHoverCell = 0x408;  // in the grid widget: cell coord {vtbl, X, Y}
-    // UPuzzleGrid +0x28: float state of the auto-colour picker (0xDC9A10 adds a constant and uses
+    // UI input handlers (take the UPuzzleUIWidget), called by the bridge's inputaction.
+    constexpr uintptr_t kRvaUiTertiaryClick = 0xDE67B0;
+    constexpr uintptr_t kRvaUiFloodPaint = 0xDC01A0;
+    // UPuzzleGrid +0x28: float state of the auto-colour picker (0xDE7430 adds a constant and uses
     // the fraction; called by press, release and FloodPaint for colour 0 / -1). Found 2026-11-30.
     constexpr size_t kGridColorSeed = 0x28;
 
@@ -130,19 +143,22 @@ namespace game
         uint8_t bytes[16];
     };
     inline constexpr Sig kSigs[] = {
-        {kRvaPlaceBorder, {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xFA, 0x45, 0x33, 0xC0}},
+        {kRvaPlaceBorder, {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xFA, 0x45, 0x33, 0xC0}},
+        {kRvaSetEdge, {0x40, 0x53, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x80, 0xB9, 0xE0, 0x03, 0x00, 0x00, 0x00}},
+        {kRvaSetCellColor, {0x40, 0x53, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x30, 0x80, 0xB9, 0xE0, 0x03, 0x00, 0x00, 0x00}},
+        {kRvaSetCellRegion, {0x40, 0x53, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x30, 0x80, 0xB9, 0xE0, 0x03, 0x00, 0x00, 0x00}},
         {kRvaGetEdgeState, {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x80, 0x7A, 0x10, 0xFF, 0x48, 0x8B}},
-        {kRvaEdgeInBounds, {0x44, 0x8B, 0x42, 0x0C, 0x48, 0x8B, 0x01, 0x8B, 0x52, 0x08, 0x48, 0xFF, 0x60, 0x10, 0xCC, 0xCC}},
-        {kRvaPointerPress, {0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24}},
+        {kRvaEdgeInBounds, {0x44, 0x8B, 0x42, 0x0C, 0x48, 0x8B, 0x01, 0x8B, 0x52, 0x08, 0x48, 0xFF, 0x60, 0x18, 0xCC, 0xCC}},
+        {kRvaPointerPress, {0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24}},
         {kRvaPointerRelease, {0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xB0, 0x48, 0x81, 0xEC, 0x50}},
-        {kRvaInputFrame, {0x40, 0x55, 0x53, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x78, 0x48, 0x8B, 0x05, 0x4F, 0x94, 0x9E}},
+        {kRvaInputFrame, {0x40, 0x55, 0x53, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x78, 0x48, 0x8B, 0x05, 0x9F, 0xA2, 0xA0}},
         {kRvaCursorUpdate, {0x40, 0x53, 0x48, 0x81, 0xEC, 0xC0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x01, 0x48, 0x8B, 0xD9, 0xFF}},
-        {kRvaGridUndo, {0x48, 0x8B, 0xC4, 0x41, 0x54, 0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00, 0x48, 0x89, 0x58, 0xF0}},
-        {kRvaGridRedo, {0x48, 0x8B, 0xC4, 0x41, 0x54, 0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00, 0x48, 0x89, 0x58, 0xF0}},
-        {kRvaGridRefresh, {0x4C, 0x8B, 0xDC, 0x53, 0x56, 0x48, 0x81, 0xEC, 0xE8, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x3D}},
+        {kRvaGridUndo, {0x48, 0x8B, 0xC4, 0x57, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00, 0x48, 0x89, 0x58, 0xF0, 0x45}},
+        {kRvaGridRedo, {0x48, 0x8B, 0xC4, 0x57, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00, 0x48, 0x89, 0x58, 0xF0, 0x45}},
+        {kRvaGridRefresh, {0x4C, 0x8B, 0xDC, 0x53, 0x56, 0x48, 0x81, 0xEC, 0x58, 0x02, 0x00, 0x00, 0x48, 0x8B, 0x05, 0xFD}},
         {kRvaCubeEnter, {0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x49, 0x8D, 0x6B, 0xA1, 0x48, 0x81, 0xEC, 0xC8, 0x00, 0x00, 0x00}},
-        {kRvaOutlineRegion, {0x40, 0x55, 0x53, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x80, 0xFE, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0x80}},
-        {kRvaFloodPaint, {0x40, 0x55, 0x53, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xB9, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00}},
+        {kRvaOutlineRegion, {0x40, 0x55, 0x53, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x10, 0xFE, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0xF0}},
+        {kRvaFloodPaint, {0x40, 0x55, 0x53, 0x56, 0x48, 0x8D, 0x6C, 0x24, 0xB9, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00}},
     };
 
     inline uintptr_t g_base = 0;
@@ -162,7 +178,7 @@ namespace game
             }
         }
         const auto* vtbl = reinterpret_cast<const uintptr_t*>(g_base + kRvaEdgeVtbl);
-        if (vtbl[3] != g_base + kRvaEdgeInBounds)
+        if (vtbl[4] != g_base + kRvaEdgeInBounds)
         {
             g_bad_rva = kRvaEdgeVtbl;
             return g_ok = false;
@@ -266,13 +282,25 @@ namespace game
     inline void* g_undo_floor_grid = nullptr;
     inline int32_t g_undo_floor_depth = 0;
 
+    // The puzzle editor's changes (cells, clues, connections) aren't co-op moves.
+    inline bool editing(const void* grid_widget)
+    {
+        return grid_widget && reinterpret_cast<const uint8_t*>(grid_widget)[widget_off::kEditMode] != 0;
+    }
+    inline bool editing_grid(const void* grid)
+    {
+        void* w = nullptr;
+        if (grid) std::memcpy(&w, reinterpret_cast<const uint8_t*>(grid) + grid_off::kGridWidget, 8);
+        return editing(w);
+    }
+
     inline bool capturing_local()
     {
         return g_recorder && !g_applying_remote && (g_override_widget == nullptr || g_simulate_local);
     }
 
     // Length of the grid's shared undo history (board moves and drawing strokes).
-    constexpr size_t kGridHistoryDepth = 0x300;
+    constexpr size_t kGridHistoryDepth = 0x3C8;
 
     inline int32_t history_depth(void* grid)
     {
@@ -322,7 +350,7 @@ namespace game
         {
             reinterpret_cast<void(__fastcall*)(void*)>(g_cursor_update_original)(widget);
         }
-        if (capturing_local() && g_recorder->active())
+        if (capturing_local() && !editing(widget) && g_recorder->active())
         {
             auto [x, y] = cursor_of(widget);
             g_recorder->add_point(widget, x, y);
@@ -334,7 +362,7 @@ namespace game
     {
         const uint32_t seed_before = color_seed(grid_of(widget)); // the press may pick a colour
         reinterpret_cast<void(__fastcall*)(void*, uint8_t, int32_t, uint8_t)>(g_press_original)(widget, left, color, mode);
-        if (capturing_local())
+        if (capturing_local() && !editing(widget))
         {
             auto [x, y] = cursor_of(widget);
             g_recorder->begin_gesture(widget, mode, color, left, x, y, seed_before);
@@ -345,7 +373,7 @@ namespace game
     {
         if (grid && grid == g_undo_floor_grid && history_depth(grid) <= g_undo_floor_depth) return; // at the floor
         reinterpret_cast<void(__fastcall*)(void*)>(g_undo_original)(grid);
-        if (capturing_local())
+        if (capturing_local() && !editing_grid(grid))
         {
             actions::Action a;
             a.kind = actions::Action::Kind::Undo;
@@ -357,7 +385,7 @@ namespace game
     inline void __fastcall redo_detour(void* grid)
     {
         reinterpret_cast<void(__fastcall*)(void*)>(g_redo_original)(grid);
-        if (capturing_local())
+        if (capturing_local() && !editing_grid(grid))
         {
             actions::Action a;
             a.kind = actions::Action::Kind::Redo;
@@ -390,7 +418,7 @@ namespace game
         const int32_t cx = cell ? cell->X : 0, cy = cell ? cell->Y : 0;
         reinterpret_cast<void(__fastcall*)(void*, FCellCoordinate*)>(g_outline_original)(grid, cell);
         // Not while a gesture is being recorded: then it is part of that gesture.
-        if (cell && capturing_local() && !g_recorder->active())
+        if (cell && capturing_local() && !editing_grid(grid) && !g_recorder->active())
         {
             actions::Action a;
             a.kind = actions::Action::Kind::Outline;
@@ -407,7 +435,7 @@ namespace game
     {
         const uint32_t seed_before = color_seed(grid_of(widget));
         reinterpret_cast<void(__fastcall*)(void*, int32_t)>(g_flood_original)(widget, color);
-        if (capturing_local() && !g_recorder->active())
+        if (capturing_local() && !editing(widget) && !g_recorder->active())
         {
             actions::Action a;
             a.kind = actions::Action::Kind::Fill;
@@ -496,7 +524,7 @@ namespace game
     }
 
     // ---- Save data: ULocalSaveData.PuzzleData (TMap<FString, FPuzzleSaveData>) ----
-    // UPuzzleManager +0xF8 = ULocalSaveData* ActiveSaveData; its PuzzleData TMap is at +0x28.
+    // UPuzzleManager +0xE8 = ULocalSaveData* ActiveSaveData; its PuzzleData TMap is at +0x28.
     // TMap layout (UE 4.27): TSparseArray { TArray Data @0, TBitArray AllocationFlags @0x10
     // (inline uint32[4] @0x10, SecondaryData* @0x20, NumBits @0x28, MaxBits @0x2C), FirstFree
     // @0x30, NumFree @0x34 }, then the hash. Element = TSetElement<TPair<FString, FPuzzleSaveData>>
@@ -506,7 +534,7 @@ namespace game
     // EdgeStates TArray<uint8> @0x38.
     namespace save_off
     {
-        constexpr size_t kActiveSaveData = 0xF8;   // in UPuzzleManager
+        constexpr size_t kActiveSaveData = 0xE8;   // in UPuzzleManager
         constexpr size_t kPuzzleData = 0x28;       // in ULocalSaveData
         constexpr size_t kElementSize = 0x60;
         constexpr size_t kValue = 0x10;            // FPuzzleSaveData inside the element
@@ -562,48 +590,84 @@ namespace game
         return out;
     }
 
-    // Refresh 0xDAC4B0 normally only tells the board's visuals about the changes queued in the
-    // grid's change lists (+0x320..+0x360). Arrays written directly queue nothing, so the
-    // picture kept showing the old board (0.9.2, first session on a puzzle the guest had never
-    // opened). The game's own whole-board loads (0xDD0F05, 0xDF42E5) set the byte at +0x368
-    // first, which makes the refresh broadcast a full rebuild instead; do the same.
-    constexpr size_t kGridFullRefresh = 0x368;
-    inline void full_refresh(void* grid)
+    // The refresh only redraws what is queued in the grid's change lists (+0x3E8..+0x448), so
+    // arrays written directly leave the old picture on screen. Whole boards are therefore loaded
+    // through the game's own setters, which write the array and queue the change. (The byte at
+    // +0x450 used to force a full rebuild; since the 2026-12-24 game update it does the opposite
+    // and the queued changes are not drawn.)
+    inline void refresh(void* grid)
     {
-        auto* flag = reinterpret_cast<uint8_t*>(grid) + kGridFullRefresh;
-        const uint8_t was = *flag;
-        *flag = 1;
         reinterpret_cast<void(__fastcall*)(void*)>(g_base + kRvaGridRefresh)(grid);
-        *flag = was;
     }
 
-    // Writes a snapshot into the live grid and refreshes it. Fails (false) if sizes differ.
+    // The four board arrays, in the order used by snapshots.
+    inline constexpr size_t kBoardOffs[4] = {grid_off::kEdgesH, grid_off::kEdgesV, grid_off::kCellColors, grid_off::kCellRegions};
+    inline constexpr size_t kBoardElem[4] = {1, 1, 4, 4};
+    inline constexpr size_t kBoardStride[4] = {grid_off::kEdgesHStride, grid_off::kEdgesVStride, grid_off::kCellColorsStride, grid_off::kCellRegionsStride};
+
+    // Makes the live board equal to `src` (four arrays with the grid's own sizes) and queues every
+    // difference for redrawing. Does not refresh.
+    inline void set_board(void* grid, const uint8_t* const src[4])
+    {
+        const auto g = reinterpret_cast<uintptr_t>(grid);
+        // The setters do nothing on an inactive grid.
+        auto* active = reinterpret_cast<uint8_t*>(g + grid_off::kActive);
+        const uint8_t was_active = *active;
+        *active = 1;
+        for (int i = 0; i < 4; ++i)
+        {
+            const auto data = read<uintptr_t>(g + kBoardOffs[i]);
+            const auto num = read<int32_t>(g + kBoardOffs[i] + 8);
+            const auto stride = read<int32_t>(g + kBoardStride[i]);
+            if (!data || num <= 0) continue;
+            for (int32_t k = 0; stride > 0 && k < num; ++k)
+            {
+                const void* now = reinterpret_cast<const void*>(data + k * kBoardElem[i]);
+                const uint8_t* want = src[i] + k * kBoardElem[i];
+                if (std::memcmp(now, want, kBoardElem[i]) == 0) continue;
+                if (i < 2)
+                {
+                    auto e = edge(k % stride, k / stride, static_cast<uint8_t>(i));
+                    // last argument: draw order, -1 = next
+                    reinterpret_cast<void(__fastcall*)(void*, FEdgeCoordinate*, uint8_t, int32_t)>(g_base + kRvaSetEdge)(grid, &e, *want, -1);
+                }
+                else
+                {
+                    FCellCoordinate c{};
+                    c.vtbl = reinterpret_cast<const void*>(g_base + kRvaCellVtbl);
+                    c.X = k % stride;
+                    c.Y = k / stride;
+                    int32_t v;
+                    std::memcpy(&v, want, 4);
+                    reinterpret_cast<void(__fastcall*)(void*, FCellCoordinate*, int32_t)>(
+                        g_base + (i == 2 ? kRvaSetCellColor : kRvaSetCellRegion))(grid, &c, v);
+                }
+            }
+            // The setters skip cells outside the shape; keep the arrays exactly equal anyway.
+            std::memcpy(reinterpret_cast<void*>(data), src[i], static_cast<size_t>(num) * kBoardElem[i]);
+        }
+        *active = was_active;
+    }
+
+    // Writes a snapshot into the live grid and redraws it. Fails (false) if sizes differ.
     inline bool load_board_snapshot(void* grid, const std::vector<uint8_t>& snap)
     {
         if (!g_ok || !grid || snap.size() < 16) return false;
-        const size_t offs[] = {grid_off::kEdgesH, grid_off::kEdgesV, grid_off::kCellColors, grid_off::kCellRegions};
-        const size_t elem[] = {1, 1, 4, 4};
         const auto g = reinterpret_cast<uintptr_t>(grid);
+        const uint8_t* src[4];
         size_t at = 16;
         for (int i = 0; i < 4; ++i)
         {
             int32_t want;
             std::memcpy(&want, snap.data() + i * 4, 4);
-            const auto num = read<int32_t>(g + offs[i] + 8);
-            const size_t n = static_cast<size_t>(want) * elem[i];
+            const auto num = read<int32_t>(g + kBoardOffs[i] + 8);
+            const size_t n = static_cast<size_t>(want) * kBoardElem[i];
             if (want != num || at + n > snap.size()) return false;
+            src[i] = snap.data() + at;
             at += n;
         }
-        at = 16;
-        for (int i = 0; i < 4; ++i)
-        {
-            const auto data = read<uintptr_t>(g + offs[i]);
-            const auto num = read<int32_t>(g + offs[i] + 8);
-            const size_t n = static_cast<size_t>(num) * elem[i];
-            std::memcpy(reinterpret_cast<void*>(data), snap.data() + at, n);
-            at += n;
-        }
-        full_refresh(grid);
+        set_board(grid, src);
+        refresh(grid);
         return true;
     }
 

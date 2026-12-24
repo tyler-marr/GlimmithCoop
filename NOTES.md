@@ -404,3 +404,40 @@ First Steam session with Logan on 0.9 showed 289 desyncs on 0791. Causes found a
     game reads it. Run t13 with the mouse off the game.
 - Bridge: `hold <x> <y> [mode color button] | hold move <x> <y> | hold release`, `defer on|off`.
   run-t14 takes its screenshot only with -Shot, since an in-game shot stalls a background game.
+## Game update of 2026-12-24 (Steam build 27636403) and the DLC (0.9.6)
+- 0.9.5 on the updated game: signature mismatch at 0xDE0110, native moves off, so no co-op board
+  features (no crash). Every address above this section is for the OLD build; the current ones are
+  in game.hpp. Edge/cell vtable in-bounds check is now slot 4 (+0x20).
+- Moved: all functions; UPuzzleGrid fields; cube "unlocked" byte 0x4F8 -> 0x588 (missed at first:
+  t10 read the same stale offset and passed anyway); UPuzzleManager.ActiveSaveData 0xF8 -> 0xE8.
+  Unchanged: UI and grid-widget offsets used here, cube puzzle path (0x308/0x318), save records.
+- New in the grid: +0x88 shaded ("etched") cells, +0xA0 corner connections. Both belong to the
+  puzzle and only change in the puzzle editor (widget +0x430), so they are not synced. The hooks
+  don't record while the editor is active (this guard is untested).
+- **Redrawing changed.** The refresh now draws only what is queued in the change lists
+  (+0x3F0 edges, +0x400 colours, +0x410 regions; also mask, connections, shading). The full-refresh
+  byte (+0x450, was +0x368) no longer rebuilds the picture: with it set, queued changes are not
+  drawn either. Snapshots are now loaded with the game's setters (SetEdge 0xE05320, SetCellColor
+  0xE04AA0, SetCellRegion 0xE04BD0) and an ordinary refresh: game::set_board + game::refresh.
+  Before that, a guest had the right data and an old picture. `redraw` and `grid-snap partial` are gone.
+- **DLC** ("Lunar Lights Expansion") = separate campaign: own map (DLC_Overworld), own three save
+  slots (DLC1_SaveFile<n>.sav), 813 puzzles under AGeri/Puzzles/DLC1/. Players in different
+  campaigns can stay connected, but a guest can't follow: it gets "Can't follow the host: load the
+  same campaign (base game or DLC)." and follows again once the host opens a puzzle on its map.
+- Tests: `run-game.ps1 -Dlc -SaveSlot SaveFile3`; t17 (every kind of move in DLC puzzles, local vs
+  replayed), t18 (compares PICTURES of the guest's board with the host's), t15/t16 take -Dy for
+  smaller boards. `enter` can't open puzzles the save hasn't unlocked; t17 -KeepOpen can.
+- Not tested: a real second player over Steam on the new game build, Workshop puzzles.
+
+### Porting to the next game update
+1. Disassemble the new exe (tools/disasm is git-ignored; it holds this build's exe and listing).
+2. `node match.js old.asm new.asm 0xRVA...` finds moved functions; `node offs.js old.asm new.asm
+   OLD:NEW ...` lists field offsets that changed between two matched functions. Run offs.js on EVERY
+   function whose fields we use, including CubeEnter.
+3. Update game.hpp (addresses, signatures, offsets), then run all tests, t18 included.
+
+## Hash after every move (0.9.6)
+- The host kept one board hash per tick, so when several moves landed in one tick most guest hashes
+  had nothing to be compared with and drift went unnoticed. It now stores one per seq (for several
+  local moves in one tick only the last is right, so the others are skipped). Each order is logged on
+  both sides. What caused the drift with Logan on 0.9.5 is still unknown.

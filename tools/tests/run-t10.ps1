@@ -3,7 +3,7 @@ param([string]$OutDir = $env:TEMP, [string]$Puzzle = "AGeri/Puzzles/Zone2/7-1SPR
 $tools = Split-Path $PSScriptRoot
 $g = "$tools\gcoop.ps1"
 function Bridge([string[]]$cmd) { (& $g @cmd -Raw) | ConvertFrom-Json }
-function Unlocked { $addr = ((Bridge @("puzzles", ($Puzzle -split '/')[-1])).puzzles[0] -split ' @ ')[1]; (Bridge @("peek", $addr, "0x4F8", "1")).bytes }
+function Unlocked { $addr = ((Bridge @("puzzles", ($Puzzle -split '/')[-1])).puzzles[0] -split ' @ ')[1]; (Bridge @("peek", $addr, "0x588", "1")).bytes }
 "before: unlocked=$(Unlocked)"
 Bridge @("net", "leave") | Out-Null
 # The ENTER line needs the puzzle's empty board (t10-0503.snap, taken with board-snap).

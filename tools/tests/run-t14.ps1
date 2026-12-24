@@ -4,7 +4,7 @@ param([string]$Puzzle = "0763", [switch]$Shot)   # -Shot: in-game screenshot mid
 $tools = Split-Path $PSScriptRoot
 $g = "$tools\gcoop.ps1"
 $s = & $g state -Raw | ConvertFrom-Json
-if (-not $s.in_puzzle) { & $g enter $Puzzle -Raw | Out-Null; Start-Sleep 2 }
+if (-not $s.in_puzzle) { & "$tools\enter.ps1" $Puzzle | Out-Null } # retries: right after closing a puzzle the first try is ignored
 & $g net leave -Raw | Out-Null
 & $g net host-dev 27750 -Raw | Out-Null
 $job = Start-Job { param($t) powershell -ExecutionPolicy Bypass -File "$t\fakepeer.ps1" -Mode client -Port 27750 -Script "$t\tests\t14-smooth-cursor.txt" -Name Guest } -ArgumentList $tools

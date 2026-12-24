@@ -50,7 +50,7 @@ namespace session
     // Protocol 3 (0.9): mod versions in HELLO/WELCOME, "BYE version" refusal. Builds 0.8 and
     // older speak protocol 2 and answer a mismatch with "BYE protocol mismatch (host 2)".
     constexpr int kProtocol = 4; // 4: OUTLINE and FILL actions
-    constexpr const char* kModVersion = "0.9.5";
+    constexpr const char* kModVersion = "0.9.6";
 
     // What the session needs from the game. All calls happen on the game thread.
     struct GameApi
@@ -213,6 +213,7 @@ namespace session
         std::vector<Buffered> m_deferred_orders;
         uint64_t m_busy_since{0};
         uint64_t m_last_resync_ask{0};
+        bool m_skip_hash{false};    // host_order: don't record a hash (an earlier local move of this tick)
         bool m_defer_enabled{true}; // tests can switch it off to show the old behaviour
         bool local_busy();
         void flush_deferred();
