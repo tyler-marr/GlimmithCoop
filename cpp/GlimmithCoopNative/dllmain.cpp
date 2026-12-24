@@ -863,7 +863,12 @@ class GlimmithCoopNative : public CppUserModBase
             m_map_overlay->ClearRootSet();
         }
         m_map_overlay = nullptr;
-        m_map_overlay_pc = pc;
+        m_map_overlay_pc = nullptr;
+        // While a map loads, its player controller exists before it belongs to a local player and
+        // Create returns nothing. Keep trying, or this map never gets cursors, badges or messages.
+        const uint64_t now = GetTickCount64();
+        if (now - m_map_overlay_tried < 250) return;
+        m_map_overlay_tried = now;
         auto* lib = resolve_object("/Script/UMG.Default__WidgetBlueprintLibrary");
         auto* cls = UObjectGlobals::StaticFindObject<UClass*>(nullptr, nullptr, STR("/Script/UMG.UserWidget"));
         if (!lib || !cls) return;
@@ -878,7 +883,13 @@ class GlimmithCoopNative : public CppUserModBase
         create.call(lib);
         flags = saved;
         auto* w = create.get<UObject*>(STR("ReturnValue"));
-        if (!w) { Output::send<LogLevel::Warning>(STR("[GCoopN] map overlay: create failed\n")); return; }
+        if (!w)
+        {
+            if (!m_map_overlay_failed) Output::send<LogLevel::Warning>(STR("[GCoopN] map overlay: not ready yet, will retry\n"));
+            m_map_overlay_failed = true;
+            return;
+        }
+        m_map_overlay_failed = false;
         // Nothing the GC sees holds this widget (the viewport keeps only its Slate side), so
         // without this it is collected about a minute later and m_map_overlay dangles.
         w->SetRootSet();
@@ -889,11 +900,14 @@ class GlimmithCoopNative : public CppUserModBase
         if (vis.bind(w, STR("SetVisibility"))) { vis.set<uint8_t>(STR("InVisibility"), 3); vis.call(w); } // HitTestInvisible
         if (add.bind(w, STR("AddToViewport"))) { add.set<int32_t>(STR("ZOrder"), 50); add.call(w); }
         m_map_overlay = w;
+        m_map_overlay_pc = pc;
         m_project_widget.bind(resolve_object("/Script/UMG.Default__WidgetLayoutLibrary"), STR("ProjectWorldLocationToWidgetPosition"));
         Output::send<LogLevel::Verbose>(STR("[GCoopN] map overlay created\n"));
     }
     UObject* m_map_overlay{nullptr};
     UObject* m_map_overlay_pc{nullptr};
+    uint64_t m_map_overlay_tried{0};
+    bool m_map_overlay_failed{false};
     hud::ParamCall m_project_widget;
 
     // A puzzle this save had not unlocked, opened to follow the host (game::enter_cube forced
@@ -1926,6 +1940,7 @@ class GlimmithCoopNative : public CppUserModBase
             game::g_applying_remote = false;
             return ok;
         };
+        api.has_puzzle = [this](const std::string& path) { return find_cube_by_path(path) != nullptr; };
         api.open_puzzle = [this](const std::string& path) {
             auto* cube = find_cube_by_path(path);
             if (!cube) return false;

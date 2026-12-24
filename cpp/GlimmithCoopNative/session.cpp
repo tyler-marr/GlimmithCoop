@@ -84,6 +84,9 @@ namespace session
         m_pending.clear();
         m_buffer.clear();
         m_follow = Follow::Idle;
+        m_target_puzzle.clear();
+        m_wait_map = false;
+        m_wait_notice_for.clear();
         m_next_cseq = 1;
         m_hash_sent_seq = 0;
         m_depth_mark = 0;
@@ -273,8 +276,22 @@ namespace session
     // Drives a client towards the host's puzzle: close another puzzle, open the target, load.
     void Session::client_follow_tick()
     {
-        if (m_follow != Follow::Opening) return;
         const uint64_t now = m_game.now_ms();
+        if (m_wait_map && m_follow == Follow::Idle && now - m_last_map_check > 1500)
+        {
+            // The host's puzzle wasn't on our map (still in the main menu or loading, or the other
+            // campaign). Once it is, ask for the host's current board. Two looks in a row, so a map
+            // that has only just appeared gets time to finish loading.
+            m_last_map_check = now;
+            m_map_seen = m_game.has_puzzle(m_target_puzzle) ? m_map_seen + 1 : 0;
+            if (m_map_seen >= 2)
+            {
+                m_wait_map = false;
+                note("the host's puzzle is on our map now: asking for its board");
+                m_transport->send(0, "SYNC");
+            }
+        }
+        if (m_follow != Follow::Opening) return;
         const std::string open = m_game.current_puzzle();
         if (open == m_target_puzzle && m_game.in_puzzle())
         {
@@ -298,8 +315,14 @@ namespace session
         else if (!m_game.open_puzzle(m_target_puzzle))
         {
             note("puzzle not found on this map: " + m_target_puzzle);
-            notice("Can't follow the host: load the same campaign (base game or DLC).");
+            // A SYNC answer while still waiting would repeat the message.
+            if (m_wait_notice_for != m_target_puzzle)
+                notice("Can't follow the host yet: load the same campaign (base game or DLC).");
+            m_wait_notice_for = m_target_puzzle;
             m_follow = Follow::Idle;
+            m_wait_map = true;
+            m_map_seen = 0;
+            m_last_map_check = now;
         }
     }
 
@@ -641,6 +664,7 @@ namespace session
             m_pending.clear();
             m_deferred_orders.clear();
             m_follow = Follow::Opening;
+            m_wait_map = false;
             m_opening_since = m_game.now_ms();
             m_last_open_attempt = 0;
             note("host is in " + puzzle + " (epoch " + std::to_string(epoch) + "): following");
@@ -654,6 +678,8 @@ namespace session
             const bool was_following = m_follow != Follow::Idle;
             m_follow = Follow::Idle;
             m_target_puzzle.clear();
+            m_wait_map = false;
+            m_wait_notice_for.clear();
             m_buffer.clear();
             m_pending.clear();
             m_deferred_orders.clear();
