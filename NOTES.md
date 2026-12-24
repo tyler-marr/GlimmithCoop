@@ -448,3 +448,19 @@ First Steam session with Logan on 0.9 showed 289 desyncs on 0791. Causes found a
   badges, messages) was created while the map was loading, failed, and was never retried.
 - Fix: the overlay is retried every 250 ms until it exists; a guest whose map lacks the host's
   puzzle checks every 1.5 s and sends SYNC once it is there. Test: t19 (game closed at the start).
+
+## Crash when the host opens a puzzle during loading (0.9.8)
+- Live crash 2026-12-24 on 0.9.7 (null read at CubeEnter+0x24D): cube+0x5A8 -> +0x208 is filled in
+  while the map loads and CubeEnter doesn't check it. The ENTER arrived in between. Now
+  game::cube_ready checks it, and a puzzle counts as openable only once the overlay has existed on
+  this map for 1 s (GameApi::puzzle_on_map: No / Loading / Ready).
+- Second crash, found by the test: reopening a puzzle while it is still animating open or closed
+  crashes inside the game. A client now leaves 1 s (kSettleMs) between opening and closing.
+- Test t20 opens and closes a puzzle 160 times across a load. 0.9.7 crashed in it (tried once).
+
+## Update button in Settings (0.9.8)
+- No automatic checks any more: GitHub is asked only when the player presses "Check for updates" on
+  the settings screen (main menu and pause menu both embed a WBP_SettingsMenu; ours is added on its
+  Construct, just above Back). The same button then says Update to X / Updating / Quit to update.
+- Back is ResumeButton_1. ptr_prop ignores FName numbers ("_1") and returns ResumeButton; use
+  find_prop for such names. ResumeButton_3 sits below Back and is only shown sometimes. Test: t21.

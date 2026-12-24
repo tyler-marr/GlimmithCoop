@@ -237,7 +237,7 @@ namespace gcoop::update
                 s->checked_ms = GetTickCount64();
                 if (!err.empty())
                 {
-                    s->error = "update check failed: " + err;
+                    s->error = err;
                     s->state = State::Failed;
                     return;
                 }
