@@ -1,0 +1,9 @@
+# Test 19: the game (client) joins from the main menu while the host is already in a puzzle.
+# Once its save has loaded, it must ask for the board and follow. run-t19.ps1 checks the game side.
+expect ^HELLO 4 8000
+send ENTER 2 0 AGeri/Puzzles/Zone2/7-1SPR/0503.puz SNAPSHOT
+expect ^SYNC 60000
+send ENTER 2 0 AGeri/Puzzles/Zone2/7-1SPR/0503.puz SNAPSHOT
+wait 10000
+send EXIT 2
+wait 4000

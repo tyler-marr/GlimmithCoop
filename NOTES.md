@@ -441,3 +441,10 @@ First Steam session with Logan on 0.9 showed 289 desyncs on 0791. Causes found a
   had nothing to be compared with and drift went unnoticed. It now stores one per seq (for several
   local moves in one tick only the last is right, so the others are skipped). Each order is logged on
   both sides. What caused the drift with Logan on 0.9.5 is still unknown.
+
+## Joining before the save is loaded (0.9.7)
+- Seen live 2026-12-24: an invite started the game, so it joined from the main menu. The host's
+  ENTER arrived with no map loaded and following gave up for good; then the map overlay (cursors,
+  badges, messages) was created while the map was loading, failed, and was never retried.
+- Fix: the overlay is retried every 250 ms until it exists; a guest whose map lacks the host's
+  puzzle checks every 1.5 s and sends SYNC once it is there. Test: t19 (game closed at the start).

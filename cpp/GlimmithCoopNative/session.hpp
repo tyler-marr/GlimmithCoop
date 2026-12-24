@@ -50,7 +50,7 @@ namespace session
     // Protocol 3 (0.9): mod versions in HELLO/WELCOME, "BYE version" refusal. Builds 0.8 and
     // older speak protocol 2 and answer a mismatch with "BYE protocol mismatch (host 2)".
     constexpr int kProtocol = 4; // 4: OUTLINE and FILL actions
-    constexpr const char* kModVersion = "0.9.6";
+    constexpr const char* kModVersion = "0.9.7";
 
     // What the session needs from the game. All calls happen on the game thread.
     struct GameApi
@@ -65,6 +65,7 @@ namespace session
         std::function<std::string()> snapshot;                   // base64 board snapshot of the open puzzle
         std::function<bool(const std::string&)> load_snapshot;   // load a base64 snapshot into the open puzzle
         std::function<bool(const std::string&)> open_puzzle;     // start opening a puzzle by path (async)
+        std::function<bool(const std::string&)> has_puzzle;      // the puzzle is on the loaded map
         std::function<void()> close_puzzle;
         std::function<void(bool)> set_undo_floor;                // true: floor at current depth; false: none
         std::function<uint64_t()> now_ms;
@@ -198,6 +199,10 @@ namespace session
         int m_hash_sent_seq{0};
         Follow m_follow{Follow::Idle};
         std::string m_target_puzzle;
+        bool m_wait_map{false};                // the host's puzzle wasn't on our map: follow once it is
+        int m_map_seen{0};
+        std::string m_wait_notice_for;         // puzzle the player was already told about
+        uint64_t m_last_map_check{0};
         std::string m_target_snapshot;
         int m_target_seq{0};
         std::vector<Buffered> m_buffer;        // ORDERs received while opening
