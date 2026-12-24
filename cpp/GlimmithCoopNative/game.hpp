@@ -103,6 +103,7 @@ namespace game
     // Found 2026-11-29 from writes to GeriMapCamera+0x4C0.
     constexpr uintptr_t kRvaCubeEnter = 0xDCE510;
     constexpr size_t kCubeUnlocked = 0x588;
+    constexpr size_t kCubeDisplay = 0x5A8;  // set while the map loads; see cube_ready
     // Found from the UI's input bindings (0xDB6BB0): TertiaryClick (middle mouse, 0xDE67B0)
     // runs an input frame and, when the mouse is idle and not in the puzzle editor, calls
     // OutlineRegion(grid, cell under cursor = widget+0x408) = border around that shape.
@@ -233,12 +234,22 @@ namespace game
         std::memcpy(reinterpret_cast<void*>(w + widget_off::kCursorY), &y, 4);
     }
 
+    // CubeEnter follows cube+0x5A8 -> +0x208 without checking it. The game fills it in while the map
+    // loads, so opening a puzzle before then crashes the game (seen live 2026-12-24).
+    inline bool cube_ready(void* cube)
+    {
+        const auto ptr_at = [](uintptr_t a) { return *reinterpret_cast<const uintptr_t*>(a); };
+        const auto display = ptr_at(reinterpret_cast<uintptr_t>(cube) + kCubeDisplay);
+        const auto inner = display ? ptr_at(display + 0x208) : 0;
+        return inner && ptr_at(inner + 0x250) && ptr_at(inner + 0x248);
+    }
+
     // Opens a puzzle directly. force_unlock sets the cube's unlocked byte first (for a guest who
     // hasn't unlocked the host's puzzle yet). Returns false if natives are unavailable.
     // *forced is set when the byte was changed (the mod locks it again on exit unless solved).
     inline bool enter_cube(void* cube, bool force_unlock, bool* forced = nullptr)
     {
-        if (!g_ok || !cube) return false;
+        if (!g_ok || !cube || !cube_ready(cube)) return false;
         auto* unlocked = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(cube) + kCubeUnlocked);
         if (*unlocked == 0)
         {

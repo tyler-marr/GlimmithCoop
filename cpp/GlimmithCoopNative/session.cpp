@@ -34,6 +34,7 @@ namespace session
 
         constexpr uint64_t kOpenRetryMs = 3000;
         constexpr uint64_t kOpenGiveUpMs = 30000;
+        constexpr uint64_t kSettleMs = 1000;
     } // namespace
 
     void Session::note(const std::string& msg)
@@ -86,6 +87,7 @@ namespace session
         m_follow = Follow::Idle;
         m_target_puzzle.clear();
         m_wait_map = false;
+        m_close_wanted = false;
         m_wait_notice_for.clear();
         m_next_cseq = 1;
         m_hash_sent_seq = 0;
@@ -182,6 +184,7 @@ namespace session
 
     void Session::on_local_enter(const std::string& puzzle)
     {
+        m_last_transition = m_game.now_ms();
         if (!m_transport) return;
         if (m_transport->is_host())
         {
@@ -201,6 +204,7 @@ namespace session
 
     void Session::on_local_exit()
     {
+        m_last_transition = m_game.now_ms();
         if (!m_transport) return;
         if (m_transport->is_host())
         {
@@ -283,12 +287,22 @@ namespace session
             // campaign). Once it is, ask for the host's current board. Two looks in a row, so a map
             // that has only just appeared gets time to finish loading.
             m_last_map_check = now;
-            m_map_seen = m_game.has_puzzle(m_target_puzzle) ? m_map_seen + 1 : 0;
+            m_map_seen = m_game.puzzle_on_map(m_target_puzzle) == GameApi::OnMap::Ready ? m_map_seen + 1 : 0;
             if (m_map_seen >= 2)
             {
                 m_wait_map = false;
                 note("the host's puzzle is on our map now: asking for its board");
                 m_transport->send(0, "SYNC");
+            }
+        }
+        const bool settled = now - m_last_transition >= kSettleMs;
+        if (m_close_wanted && settled)
+        {
+            m_close_wanted = false;
+            if (!m_game.current_puzzle().empty())
+            {
+                m_last_transition = now;
+                m_game.close_puzzle();
             }
         }
         if (m_follow != Follow::Opening) return;
@@ -305,24 +319,34 @@ namespace session
             notice("Couldn't open the host's puzzle. The host can leave and re-open it to try again.");
             return;
         }
-        if (now - m_last_open_attempt < kOpenRetryMs) return;
-        m_last_open_attempt = now;
+        if (!settled || now - m_last_open_attempt < kOpenRetryMs) return;
         if (!open.empty())
         {
+            m_last_transition = now;
             note("closing " + open + " to follow the host");
             m_game.close_puzzle();
         }
-        else if (!m_game.open_puzzle(m_target_puzzle))
+        else if (const auto on_map = m_game.puzzle_on_map(m_target_puzzle);
+                 on_map != GameApi::OnMap::Ready || !m_game.open_puzzle(m_target_puzzle))
         {
-            note("puzzle not found on this map: " + m_target_puzzle);
+            m_last_open_attempt = now;
+            const bool loading = on_map == GameApi::OnMap::Loading;
+            note((loading ? "map still loading, waiting to open " : "puzzle not found on this map: ") + m_target_puzzle);
             // A SYNC answer while still waiting would repeat the message.
-            if (m_wait_notice_for != m_target_puzzle)
+            if (!loading && m_wait_notice_for != m_target_puzzle)
+            {
                 notice("Can't follow the host yet: load the same campaign (base game or DLC).");
-            m_wait_notice_for = m_target_puzzle;
+                m_wait_notice_for = m_target_puzzle;
+            }
             m_follow = Follow::Idle;
             m_wait_map = true;
             m_map_seen = 0;
             m_last_map_check = now;
+        }
+        else
+        {
+            m_last_open_attempt = now;
+            m_last_transition = now;
         }
     }
 
@@ -665,6 +689,7 @@ namespace session
             m_deferred_orders.clear();
             m_follow = Follow::Opening;
             m_wait_map = false;
+            m_close_wanted = false;
             m_opening_since = m_game.now_ms();
             m_last_open_attempt = 0;
             note("host is in " + puzzle + " (epoch " + std::to_string(epoch) + "): following");
@@ -684,8 +709,9 @@ namespace session
             m_pending.clear();
             m_deferred_orders.clear();
             m_game.set_undo_floor(false);
-            if (was_following && !m_game.current_puzzle().empty()) m_game.close_puzzle();
+            m_close_wanted = was_following;
             note("host closed the puzzle");
+            client_follow_tick(); // closes it now unless it only just opened
         }
         else if (cmd == "ORDER")
         {

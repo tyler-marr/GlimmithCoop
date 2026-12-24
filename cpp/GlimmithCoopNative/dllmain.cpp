@@ -478,9 +478,19 @@ class GlimmithCoopNative : public CppUserModBase
     };
     FName m_fn_menu_opened{};
     FName m_fn_menu_click{};
+    FName m_fn_construct{};
     UObject* m_menu_owner{nullptr};        // the escape menu our buttons live in
     FWeakObjectPtr m_menu_owner_weak;
     std::vector<MenuButton> m_menu_buttons;
+
+    // "Check for updates" on the settings screen. The pause menu and the main menu each have
+    // their own WBP_SettingsMenu, so there can be several.
+    struct SettingsButton
+    {
+        FWeakObjectPtr menu;   // the WBP_SettingsMenu
+        FWeakObjectPtr button; // our WBP_MenuButton in it
+    };
+    std::vector<SettingsButton> m_settings_buttons;
 
     // The game frees the escape menu (and our buttons with it) when it is closed and garbage
     // collected. Forget pointers that no longer point at a live object; using them crashed
@@ -629,6 +639,7 @@ class GlimmithCoopNative : public CppUserModBase
         };
         for (auto* n : names) m_events.emplace_back(n, FNAME_Add);
         m_fn_menu_opened = FName(STR("BP_EscapeMenuOpened"), FNAME_Add);
+        m_fn_construct = FName(STR("Construct"), FNAME_Add);
         m_fn_draw_hud = FName(STR("ReceiveDrawHUD"), FNAME_Add);
         m_fn_on_paint = FName(STR("OnPaint"), FNAME_Add);
         m_fn_menu_click = FName(STR("BndEvt__WBP_MenuButton_Button_109_K2Node_ComponentBoundEvent_2_OnButtonClickedEvent__DelegateSignature"), FNAME_Add);
@@ -671,8 +682,19 @@ class GlimmithCoopNative : public CppUserModBase
                     m_queue.post([this, context] { inject_menu_buttons(context); });
                     return;
                 }
+                if (fn == m_fn_construct)
+                {
+                    if (context && context->GetClassPrivate()->GetName() == STR("WBP_SettingsMenu_C"))
+                    {
+                        FWeakObjectPtr weak(context);
+                        m_queue.post([this, weak] { inject_settings_button(weak.Get()); });
+                    }
+                    return;
+                }
                 if (fn == m_fn_menu_click)
                 {
+                    for (const auto& b : m_settings_buttons)
+                        if (context && b.button.Get() == context) m_queue.post([this] { on_settings_button(); });
                     for (const auto& b : m_menu_buttons)
                         if (b.widget == context)
                         {
@@ -901,12 +923,14 @@ class GlimmithCoopNative : public CppUserModBase
         if (add.bind(w, STR("AddToViewport"))) { add.set<int32_t>(STR("ZOrder"), 50); add.call(w); }
         m_map_overlay = w;
         m_map_overlay_pc = pc;
+        m_map_overlay_made = GetTickCount64();
         m_project_widget.bind(resolve_object("/Script/UMG.Default__WidgetLayoutLibrary"), STR("ProjectWorldLocationToWidgetPosition"));
         Output::send<LogLevel::Verbose>(STR("[GCoopN] map overlay created\n"));
     }
     UObject* m_map_overlay{nullptr};
     UObject* m_map_overlay_pc{nullptr};
     uint64_t m_map_overlay_tried{0};
+    uint64_t m_map_overlay_made{0};
     bool m_map_overlay_failed{false};
     hud::ParamCall m_project_widget;
 
@@ -1501,7 +1525,6 @@ class GlimmithCoopNative : public CppUserModBase
     void inject_menu_buttons(UObject* escape)
     {
         if (!escape) return;
-        update_recheck_on_menu();
         menu_alive();
         if (escape == m_menu_owner && !m_menu_buttons.empty())
         {
@@ -1676,7 +1699,7 @@ class GlimmithCoopNative : public CppUserModBase
         }
         if (m_session && m_session->active()) m_session->tick(m_recorder.drain());
         cursor_tick(now_ms);
-        update_tick(now_ms);
+        update_tick();
 
         // Keep the pause-menu buttons in step with the session (it can end on its own, e.g. the
         // host leaves): refresh whenever active/host state changes.
@@ -1692,20 +1715,14 @@ class GlimmithCoopNative : public CppUserModBase
 
     gcoop::update::Updater m_updater{session::kModVersion};
     gcoop::update::State m_update_seen{gcoop::update::State::Idle};
-    bool m_update_checked_once{false};
     bool m_update_tried{false}; // the player pressed Update (so install failures are shown)
     std::wstring m_update_label; // what the Update button says (tests)
-    static constexpr uint64_t kUpdateFirstCheckMs = 8000, kUpdateRecheckMs = 30 * 60 * 1000;
 
-    // Checks GitHub shortly after start, then again (when the pause menu opens) every half hour.
-    // Announces a new version once and reports download / install progress on screen.
-    void update_tick(uint64_t now_ms)
+    // Reports the result of a check and download / install progress on screen. Nothing is asked of
+    // GitHub until the player presses "Check for updates" (automatic checks were dropped at the
+    // user's request after 0.9.7).
+    void update_tick()
     {
-        if (!m_update_checked_once && now_ms - m_started_ms > kUpdateFirstCheckMs)
-        {
-            m_update_checked_once = true;
-            m_updater.start_check();
-        }
         using S = gcoop::update::State;
         const S s = m_updater.state();
         if (s == m_update_seen) return;
@@ -1717,29 +1734,115 @@ class GlimmithCoopNative : public CppUserModBase
         case S::Available:
             net_note("update: " + ver + " available");
             if (was != S::Available)
-                post_notice("GlimmithCoop " + ver + " is out (you have " + std::string(session::kModVersion) + "). Press Esc, then Update to " + ver + ".");
+                post_notice("GlimmithCoop " + ver + " is out (you have " + std::string(session::kModVersion) + "). Press Update to " + ver + " to install it.");
             break;
-        case S::UpToDate: net_note("update: up to date (" + ver + ")"); break;
+        case S::UpToDate:
+            net_note("update: up to date (" + ver + ")");
+            post_notice("You have the latest GlimmithCoop (" + std::string(session::kModVersion) + ").");
+            break;
         case S::Downloading: post_notice("Downloading GlimmithCoop " + ver + "..."); break;
         case S::Installed:
             net_note("update: " + m_updater.log());
-            post_notice("Updated to GlimmithCoop " + ver + ". It starts working next time you start the game (Esc, then Quit to update).");
+            post_notice("Updated to GlimmithCoop " + ver + ". It starts working next time you start the game (press Quit to update).");
             break;
         case S::Failed:
-            net_note(m_updater.error());
-            if (was == S::Downloading) post_notice("Update failed: " + m_updater.error());
+            net_note("update: " + m_updater.error());
+            post_notice(was == S::Downloading ? "Update failed: " + m_updater.error() : "Couldn't check for updates. " + m_updater.error());
             break;
         default: break;
         }
         if (!m_menu_buttons.empty()) update_menu_buttons();
+        update_settings_buttons();
     }
 
-    void update_recheck_on_menu()
+    // ---- "Check for updates" on the settings screen ----
+
+    // Puts the button just above Back (ResumeButton_1, in a ScaleBox on a canvas). The place below
+    // Back belongs to a button the game shows only sometimes (ResumeButton_3).
+    void inject_settings_button(UObject* menu)
+    {
+        if (!menu) return;
+        std::erase_if(m_settings_buttons, [](const SettingsButton& b) { return !b.menu.Get() || !b.button.Get(); });
+        for (const auto& b : m_settings_buttons)
+            if (b.menu.Get() == menu)
+            {
+                update_settings_buttons();
+                return;
+            }
+        // By full name: ptr_prop ignores the "_1" (an FName number) and finds ResumeButton instead.
+        auto* back_prop = find_prop(menu, STR("ResumeButton_1"));
+        auto* back = back_prop ? *reinterpret_cast<UObject**>(reinterpret_cast<uint8_t*>(menu) + back_prop->GetOffset_ForInternal()) : nullptr;
+        auto* pc = UObjectGlobals::FindFirstOf(STR("PlayerController"));
+        auto* lib = resolve_object("/Script/UMG.Default__WidgetBlueprintLibrary");
+        auto* tmpl = call_obj(back, STR("GetParent"));
+        auto* canvas = call_obj(tmpl, STR("GetParent"));
+        if (!pc || !lib || !canvas || tmpl->GetClassPrivate()->GetName() != STR("ScaleBox") ||
+            canvas->GetClassPrivate()->GetName() != STR("CanvasPanel"))
+        {
+            Output::send<LogLevel::Warning>(STR("[GCoopN] settings: Back button not where expected; no update button (pc {} lib {} back {} parent {} canvas {})\n"), pc != nullptr, lib != nullptr,
+                                            widen(object_name(back)), widen(object_name(tmpl)), widen(object_name(canvas)));
+            return;
+        }
+        auto* button = call_obj(lib, STR("Create"),
+                                {{STR("WorldContextObject"), menu}, {STR("WidgetType"), back->GetClassPrivate()}, {STR("OwningPlayer"), pc}});
+        auto* scale = UObjectGlobals::StaticConstructObject(FStaticConstructObjectParameters(tmpl->GetClassPrivate(), tmpl->GetOuterPrivate()));
+        if (!button || !scale) return;
+        copy_via_setter(tmpl, STR("Stretch"), scale, STR("SetStretch"));
+        copy_via_setter(tmpl, STR("StretchDirection"), scale, STR("SetStretchDirection"));
+        copy_via_setter(tmpl, STR("UserSpecifiedScale"), scale, STR("SetUserSpecifiedScale"));
+        copy_slot(ptr_prop(back, STR("Slot")), call_obj(scale, STR("AddChild"), {{STR("Content"), button}}));
+        auto* back_slot = ptr_prop(tmpl, STR("Slot"));
+        auto* slot = call_obj(canvas, STR("AddChildToCanvas"), {{STR("Content"), scale}});
+        if (!back_slot || !slot) return;
+        copy_via_setter(back_slot, STR("LayoutData"), slot, STR("SetLayout"));
+        struct Vec2 { float x, y; };
+        hud::ParamCall get_pos, set_pos;
+        if (get_pos.bind(back_slot, STR("GetPosition")) && set_pos.bind(slot, STR("SetPosition")))
+        {
+            get_pos.call(back_slot);
+            Vec2 pos = get_pos.get<Vec2>(STR("ReturnValue"));
+            pos.y -= 112.67f; // the game's own spacing between these buttons
+            set_pos.set<Vec2>(STR("InPosition"), pos);
+            set_pos.call(slot);
+        }
+        m_settings_buttons.push_back({FWeakObjectPtr(menu), FWeakObjectPtr(button)});
+        Output::send<LogLevel::Verbose>(STR("[GCoopN] settings: added the update button\n"));
+        update_settings_buttons();
+    }
+
+    std::wstring settings_button_label()
+    {
+        using S = gcoop::update::State;
+        switch (m_updater.state())
+        {
+        case S::Checking: return L"Checking...";
+        case S::UpToDate: return L"Up to date";
+        case S::Available: return L"Update to " + widen(m_updater.latest());
+        case S::Downloading: return L"Updating...";
+        case S::Installed: return L"Quit to update";
+        case S::Failed: return m_update_tried ? L"Retry update" : L"Check for updates";
+        default: return L"Check for updates";
+        }
+    }
+
+    void update_settings_buttons()
+    {
+        const auto label = settings_button_label();
+        for (const auto& b : m_settings_buttons)
+            if (auto* w = b.button.Get(); w && b.menu.Get()) set_text_block(ptr_prop(w, STR("ButtonText")), label, w);
+    }
+
+    // Checks, or carries on with an update that a check has found.
+    void on_settings_button()
     {
         using S = gcoop::update::State;
         const S s = m_updater.state();
-        if ((s == S::UpToDate || (s == S::Failed && !m_update_tried)) && GetTickCount64() - m_updater.checked_ms() > kUpdateRecheckMs)
+        if (s == S::Available || s == S::Installed || (s == S::Failed && m_update_tried)) on_menu_button(MenuAction::Update);
+        else if (!m_updater.busy())
+        {
             m_updater.start_check();
+        }
+        update_settings_buttons();
     }
 
     void net_note(const std::string& msg)
@@ -1940,7 +2043,16 @@ class GlimmithCoopNative : public CppUserModBase
             game::g_applying_remote = false;
             return ok;
         };
-        api.has_puzzle = [this](const std::string& path) { return find_cube_by_path(path) != nullptr; };
+        api.puzzle_on_map = [this](const std::string& path) {
+            using OnMap = session::GameApi::OnMap;
+            auto* cube = find_cube_by_path(path);
+            if (!cube) return OnMap::No;
+            // The overlay needs a player controller with a local player, so it doubles as "this map
+            // has started"; give the map a second after that.
+            auto* pc = UObjectGlobals::FindFirstOf(STR("PlayerController"));
+            const bool started = pc && pc == m_map_overlay_pc && GetTickCount64() - m_map_overlay_made > 1000;
+            return started && game::cube_ready(cube) ? OnMap::Ready : OnMap::Loading;
+        };
         api.open_puzzle = [this](const std::string& path) {
             auto* cube = find_cube_by_path(path);
             if (!cube) return false;
@@ -2278,7 +2390,7 @@ class GlimmithCoopNative : public CppUserModBase
                          return std::string("{\"ok\":true}");
                      });
 
-        m_bridge.add("menu", "inject | show | hide | click <host|invite|leave|update> | list -> pause-menu co-op buttons (tests)", [this](const Args& a) {
+        m_bridge.add("menu", "inject | show | hide | click <host|invite|leave|update|check> | list -> pause-menu co-op buttons (tests)", [this](const Args& a) {
             if (a.empty()) return gcoop::json_error("usage: menu inject|show|hide|click <host|invite|leave>|list");
             auto* escape = UObjectGlobals::FindFirstOf(STR("WBP_EscapeMenu_C"));
             if (!escape) return gcoop::json_error("no escape menu yet");
@@ -2291,6 +2403,17 @@ class GlimmithCoopNative : public CppUserModBase
             else if (a[0] == "hide")
             {
                 if (auto* fn = escape->GetFunctionByNameInChain(STR("RemoveFromParent"))) invoke(escape, fn, {});
+            }
+            else if (a[0] == "click" && a.size() > 1 && a[1] == "check")
+            {
+                for (const auto& b : m_settings_buttons)
+                    if (auto* w = b.button.Get())
+                        if (auto* fn = w->GetFunctionByNameInChain(
+                                STR("BndEvt__WBP_MenuButton_Button_109_K2Node_ComponentBoundEvent_2_OnButtonClickedEvent__DelegateSignature")))
+                        {
+                            invoke(w, fn, {});
+                            break;
+                        }
             }
             else if (a[0] == "click" && a.size() > 1)
             {
@@ -2311,6 +2434,7 @@ class GlimmithCoopNative : public CppUserModBase
                 lines.push_back(std::string(nm) + " visibility=" + (p != std::string::npos ? vis.substr(p + 14, 1) : "?") +
                                 (b.action == MenuAction::Update ? " text=" + narrow(m_update_label) : std::string()));
             }
+            lines.push_back("settings buttons=" + std::to_string(m_settings_buttons.size()) + " text=" + narrow(settings_button_label()));
             return "{\"ok\":true,\"buttons\":" + json_lines(lines) + "}";
         });
 

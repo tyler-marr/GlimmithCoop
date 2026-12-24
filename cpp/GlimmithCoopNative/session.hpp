@@ -50,7 +50,7 @@ namespace session
     // Protocol 3 (0.9): mod versions in HELLO/WELCOME, "BYE version" refusal. Builds 0.8 and
     // older speak protocol 2 and answer a mismatch with "BYE protocol mismatch (host 2)".
     constexpr int kProtocol = 4; // 4: OUTLINE and FILL actions
-    constexpr const char* kModVersion = "0.9.7";
+    constexpr const char* kModVersion = "0.9.8";
 
     // What the session needs from the game. All calls happen on the game thread.
     struct GameApi
@@ -65,7 +65,8 @@ namespace session
         std::function<std::string()> snapshot;                   // base64 board snapshot of the open puzzle
         std::function<bool(const std::string&)> load_snapshot;   // load a base64 snapshot into the open puzzle
         std::function<bool(const std::string&)> open_puzzle;     // start opening a puzzle by path (async)
-        std::function<bool(const std::string&)> has_puzzle;      // the puzzle is on the loaded map
+        enum class OnMap { No, Loading, Ready };
+        std::function<OnMap(const std::string&)> puzzle_on_map; // can this puzzle be opened on the current map?
         std::function<void()> close_puzzle;
         std::function<void(bool)> set_undo_floor;                // true: floor at current depth; false: none
         std::function<uint64_t()> now_ms;
@@ -201,6 +202,10 @@ namespace session
         std::string m_target_puzzle;
         bool m_wait_map{false};                // the host's puzzle wasn't on our map: follow once it is
         int m_map_seen{0};
+        // Reopening a puzzle while the game still animates it opening or closing crashes the game,
+        // so a client leaves kSettleMs between the two.
+        uint64_t m_last_transition{0};
+        bool m_close_wanted{false};            // the host left: close our puzzle once settled
         std::string m_wait_notice_for;         // puzzle the player was already told about
         uint64_t m_last_map_check{0};
         std::string m_target_snapshot;
