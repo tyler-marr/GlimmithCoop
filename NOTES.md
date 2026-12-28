@@ -464,3 +464,59 @@ First two-player Steam session on 0.9 showed 289 desyncs on 0791. Causes found a
   Construct, just above Back). The same button then says Update to X / Updating / Quit to update.
 - Back is ResumeButton_1. ptr_prop ignores FName numbers ("_1") and returns ResumeButton; use
   find_prop for such names. ResumeButton_3 sits below Back and is only shown sometimes. Test: t21.
+
+## Undo desync (0.9.9)
+- Live log 2026-12-28 (from the guest, DLC "Pedantic" puzzles, all 8 colours in the
+  wheel): a resync raised the guest's undo floor to that moment while the host's stayed at the
+  puzzle's start, so the host's UNDOs were refused on the guest (depth stuck at 1037, DESYNC on
+  every one), and the guest couldn't undo past it either. The resyncs themselves came mostly from
+  host moves with automatic colour (-1) that replayed differently on the guest.
+- Now the host sends BOARD (exact changes + its history depth) before each ORDER. Guests put their
+  board right in the same tick, map host depths to their own for undo, and leave their own
+  undo/redo to the host (one round trip). Protocol stays 4: older versions ignore BOARD, but both
+  players need the new version for the fix.
+- tools/test-session.ps1: simulation without the game (delays, 2-4 players, replays that differ on
+  purpose). Known gap: a redo of a drawing can be lost on a guest after a corrected move.
+- Auto colour counts through the CustomPalette TSet in its own order (the order the colours were
+  switched on), so equal wheels could pick different colours. apply_palette now always refills the
+  set in ascending order. Two real copies, wheels filled in different orders: 15 corrected moves in
+  226 before, 1 in 409 after; no desyncs, boards equal in both. Undo past a late join works.
+
+## Shared map view and open walls (0.9.9)
+- Host sends VIEW (map, position, yaw, zoom; up to 20/s) and WALLS (fog walls open in its save).
+  Older versions ignore both. Guests jump to the host on joining and after a shared puzzle, and can
+  follow with the Esc menu button; any movement of their own stops that (drift without input is 0).
+- Map camera: GeriMapCamera. The wanted zoom is a private float 8 bytes before PuzzleActor; the
+  spring arm length alone is overwritten every frame.
+- Regions are closed by BP_FogOfWar_C actors: Sphere visible with collision 3, Cylinder hidden with
+  collision 1; both hidden with 0 once open. Guests switch the host's open ones off and restore them
+  on leaving. Never call their Unlock (the game's own way, may touch saves and achievements); if the
+  game calls it, the mod stops tracking that wall. Window gates (plinths) are the same in all saves.
+- The save stores the camera, even behind a wall that was only open in co-op. The position from
+  before co-op is noted in main.dll.walls-<map>-<slot> and restored if a closed wall is in between;
+  the note is deleted only after the game has saved again with the walls closed (or a crash before
+  that save would load the player into the fog).
+- The fog does not stop the camera, only hides the region: walking through it worked the same with
+  walls closed, opened by co-op and open in the save (15 lines each way, three walls).
+- A shared puzzle adds a record for itself to the guest's save (as before); solved counts and hints
+  don't change.
+- tools/viewtest.js after `pair.ps1 -MapOnly -Base -GuestSlot SaveFile2` (an empty save); bridge
+  command: view.
+
+## Puzzle progress in the Esc menu (0.9.9)
+- Areas are the map's PuzzleCounter actors (BP_StainedGlassPlinth_C): AreaName and prerequisites (its
+  puzzles; same totals as GetTotalPuzzleCount). The two finales count windows, so they are left out.
+  28 areas in the base game, 15 in the DLC. Solved puzzles per player are the DONE lists, so no new
+  messages; players on the other campaign show 0. Total counts each puzzle once.
+- Drawn on an own widget above the menu, only while open. A thick line's ends stick out by half its
+  thickness, so filled boxes are stacks of thin lines.
+- tools/progresstest.js <copy>: every count against the game's GetSolvedPuzzleCount.
+
+## Test copies beside a normal game
+- tools/sandbox.ps1 a|b: copies in ..\\GlimmithSandbox (game, game-b), own saves with -UserDir, no
+  window (-RenderOffScreen), GCOOP_TEST gives the bridge its own pipe and keeps the mod off Steam.
+- tools/pair.ps1 [puzzle]: restarts both, loads the DLC save, connects them, opens a puzzle.
+  tools/soak.js [seconds] [undo share] [seed]: random simultaneous moves, then compares boards.
+  tools/gc.js <a|b|-> <command>: fast bridge client.
+- Steam counts the copies as the game running (steam_appid.txt): quit them (pair.ps1 -Quit) when
+  done. The game itself may still reach achievements, so do not solve new puzzles in a copy.

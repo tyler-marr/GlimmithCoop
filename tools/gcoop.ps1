@@ -16,7 +16,7 @@ $ErrorActionPreference = "Stop"
 if (-not $Command) { $Command = @("help") }
 $line = ($Command -join " ")
 
-$pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", "GlimmithCoopTest", [System.IO.Pipes.PipeDirection]::InOut)
+$pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", $(if ($env:GCOOP_TEST) { "GlimmithCoopTest-$env:GCOOP_TEST" } else { "GlimmithCoopTest" }), [System.IO.Pipes.PipeDirection]::InOut)
 try {
     $pipe.Connect([Math]::Min($TimeoutMs, 5000))
 } catch {

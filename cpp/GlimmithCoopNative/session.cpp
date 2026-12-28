@@ -1,6 +1,8 @@
 #include "session.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <sstream>
 
 namespace session
@@ -30,6 +32,72 @@ namespace session
             char buf[24];
             snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(v));
             return buf;
+        }
+
+        // What changed between two snapshots, as "<offset>:<bytes>,..." in hex; "-" if nothing did.
+        std::string board_changes(const std::vector<uint8_t>& from, const std::vector<uint8_t>& to)
+        {
+            if (from.size() != to.size()) return "?";
+            static const char* digits = "0123456789abcdef";
+            std::string s;
+            char head[16];
+            for (size_t i = 0; i < to.size();)
+            {
+                if (from[i] == to[i]) { ++i; continue; }
+                snprintf(head, sizeof(head), "%s%zx:", s.empty() ? "" : ",", i);
+                s += head;
+                // Runs continue over up to 3 equal bytes: shorter than starting another.
+                size_t end = i + 1;
+                for (size_t k = end; k < to.size() && k < end + 4; ++k)
+                    if (from[k] != to[k]) end = k + 1;
+                for (; i < end; ++i)
+                {
+                    s += digits[to[i] >> 4];
+                    s += digits[to[i] & 15];
+                }
+            }
+            return s.empty() ? "-" : s;
+        }
+
+        bool apply_changes(std::vector<uint8_t>& board, const std::string& changes)
+        {
+            if (changes == "-") return true;
+            auto hex = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
+            std::istringstream in(changes);
+            for (std::string run; std::getline(in, run, ',');)
+            {
+                const auto colon = run.find(':');
+                if (colon == std::string::npos || colon == 0 || colon > 7 || (run.size() - colon - 1) % 2) return false;
+                size_t at = 0;
+                for (size_t i = 0; i < colon; ++i)
+                {
+                    if (hex(run[i]) < 0) return false;
+                    at = at * 16 + hex(run[i]);
+                }
+                for (size_t i = colon + 1; i < run.size(); i += 2, ++at)
+                {
+                    // The first 16 bytes are the array sizes: never changed by a move.
+                    if (at < 16 || at >= board.size() || hex(run[i]) < 0 || hex(run[i + 1]) < 0) return false;
+                    board[at] = static_cast<uint8_t>(hex(run[i]) * 16 + hex(run[i + 1]));
+                }
+            }
+            return true;
+        }
+
+        // The part players see: borders and colours. The region ids after them are only labels and
+        // can differ between equal boards.
+        size_t visible_size(const std::vector<uint8_t>& snap)
+        {
+            if (snap.size() < 16) return snap.size();
+            int32_t n[4];
+            std::memcpy(n, snap.data(), sizeof(n));
+            const size_t size = 16 + static_cast<size_t>(n[0]) + static_cast<size_t>(n[1]) + 4 * static_cast<size_t>(n[2]);
+            return (std::min)(size, snap.size());
+        }
+
+        bool waits_for_host(const actions::Action& a)
+        {
+            return a.kind == actions::Action::Kind::Undo || a.kind == actions::Action::Kind::Redo;
         }
 
         constexpr uint64_t kOpenRetryMs = 3000;
@@ -72,6 +140,8 @@ namespace session
         send_my_done();
         m_host_puzzle = m_game.current_puzzle();
         if (!m_host_puzzle.empty()) m_game.set_undo_floor(true);
+        m_walls.clear();
+        m_sent_board = m_host_puzzle.empty() ? std::vector<uint8_t>{} : m_game.board();
         note("hosting: " + m_transport->describe());
     }
 
@@ -151,7 +221,7 @@ namespace session
     {
         if (m_host_puzzle.empty() || !m_game.in_puzzle()) return;
         const std::string line = "ENTER " + std::to_string(m_epoch) + " " + std::to_string(m_seq) + " " + m_host_puzzle + " " +
-                                 m_game.snapshot();
+                                 m_game.snapshot() + " " + std::to_string(m_game.depth());
         if (peer < 0) broadcast(line);
         else m_transport->send(peer, line);
     }
@@ -176,6 +246,16 @@ namespace session
             m_hash_at[m_seq] = m_game.board_hash();
             while (m_hash_at.size() > 256) m_hash_at.erase(m_hash_at.begin());
         }
+        // Mid-tick the board already holds later local moves: leave them to the next BOARD.
+        std::string changes = "?";
+        const int32_t depth = !apply_locally && a.depth_after >= 0 ? a.depth_after : m_game.depth();
+        if (!m_skip_hash)
+        {
+            auto now = m_game.board();
+            changes = board_changes(m_sent_board, now);
+            m_sent_board = std::move(now);
+        }
+        broadcast("BOARD " + std::to_string(m_epoch) + " " + std::to_string(m_seq) + " " + std::to_string(depth) + " " + changes);
         const std::string text = a.to_text();
         if (m_game.log) m_game.log("order " + std::to_string(m_epoch) + "/" + std::to_string(m_seq) + " p" + std::to_string(player_id) + " " + text.substr(0, 120));
         broadcast("ORDER " + std::to_string(m_epoch) + " " + std::to_string(m_seq) + " " + std::to_string(player_id) + " " +
@@ -194,6 +274,7 @@ namespace session
             m_deferred_submits.clear();
             m_host_puzzle = puzzle;
             m_game.set_undo_floor(true);
+            m_sent_board = m_game.board();
             host_send_enter(-1);
             note("host opened " + puzzle + " (epoch " + std::to_string(m_epoch) + ")");
             return;
@@ -237,24 +318,59 @@ namespace session
         if (seq != m_seq + 1) note("warning: sequence gap " + std::to_string(m_seq) + " -> " + std::to_string(seq));
         m_seq = seq;
 
-        if (player_id == m_my_id)
+        // The host's own result of this move, if it sent one (0.9.9 and later).
+        HostBoard host{-1, "?"};
+        const auto board = m_boards.find(seq);
+        const bool has_board = board != m_boards.end();
+        if (has_board) host = std::move(board->second);
+        m_boards.erase(m_boards.begin(), m_boards.upper_bound(seq));
+        const bool was_exact = m_host_board_exact;
+        auto take_host_board = [&] {
+            m_host_board_exact = has_board && host.changes != "?" && apply_changes(m_host_board, host.changes);
+        };
+
+        const bool in_order = player_id == m_my_id && !m_pending.empty() && m_pending.front().cseq == cseq;
+        if (in_order && waits_for_host(a)) m_pending.pop_front(); // not done here yet: do it now, below
+        else if (player_id == m_my_id)
         {
-            if (!m_pending.empty() && m_pending.front().cseq == cseq)
+            if (in_order)
             {
+                const Pending mine = m_pending.front();
                 m_pending.pop_front();
+                take_host_board();
+                if (has_board)
+                {
+                    int32_t ours = mine.depth;
+                    if (m_pending.empty())
+                    {
+                        match_board();
+                        ours = m_depth_mark = m_game.depth();
+                    }
+                    map_depth(host.depth, ours);
+                }
             }
             else
             {
                 note("desync: confirmation for cseq " + std::to_string(cseq) + " not at head of pending");
                 ++m_stats.desyncs;
+                take_host_board();
+                if (m_pending.empty()) match_board();
             }
             return;
         }
 
+        auto apply_remote = [&] {
+            if (has_board && a.kind == actions::Action::Kind::Undo) step_to(our_depth_for(host.depth));
+            else m_game.apply(a);
+            ++m_stats.remote_applied;
+            take_host_board();
+            match_board();
+            if (has_board) map_depth(host.depth, m_game.depth());
+        };
+
         if (m_pending.empty())
         {
-            m_game.apply(a);
-            ++m_stats.remote_applied;
+            apply_remote();
             m_depth_mark = m_game.depth();
             return;
         }
@@ -264,17 +380,59 @@ namespace session
         ++m_stats.rollbacks;
         for (auto it = m_pending.rbegin(); it != m_pending.rend(); ++it)
             if (it->delta != 0) m_game.step_history(it->delta);
-        m_game.apply(a);
-        ++m_stats.remote_applied;
+        if (was_exact) match_board(); // the move must start from the board the host had
+        apply_remote();
         for (auto& p : m_pending)
         {
             const int32_t before = m_game.depth();
-            m_game.apply(p.action);
-            p.delta = m_game.depth() - before;
+            if (!waits_for_host(p.action)) m_game.apply(p.action);
+            p.depth = m_game.depth();
+            p.delta = p.depth - before;
         }
         m_depth_mark = m_game.depth();
         note("rollback: remote seq " + std::to_string(seq) + " ordered before " + std::to_string(m_pending.size()) +
              " pending action(s)");
+    }
+
+    void Session::match_board()
+    {
+        if (!m_host_board_exact) return;
+        const auto now = m_game.board();
+        const size_t n = visible_size(m_host_board);
+        if (now.size() != m_host_board.size() || std::equal(now.begin(), now.begin() + n, m_host_board.begin())) return;
+        ++m_stats.corrections;
+        if (m_game.log)
+        {
+            auto shown = now;
+            std::copy(m_host_board.begin() + n, m_host_board.end(), shown.begin() + n);
+            m_game.log("corrected at seq " + std::to_string(m_seq) + ": " + board_changes(shown, m_host_board).substr(0, 200));
+        }
+        m_game.set_board(m_host_board);
+    }
+
+    void Session::map_depth(int32_t host_depth, int32_t ours)
+    {
+        // Anything further on was undone and replaced, or is redone from here.
+        m_depths.erase(m_depths.lower_bound(host_depth), m_depths.end());
+        m_depths[host_depth] = ours;
+    }
+
+    int32_t Session::our_depth_for(int32_t host_depth) const
+    {
+        const auto hi = m_depths.lower_bound(host_depth);
+        if (hi != m_depths.end() && hi->first == host_depth) return hi->second;
+        // From before we joined: our history has nothing to take back, only the board can follow.
+        if (hi == m_depths.begin()) return hi == m_depths.end() ? -1 : hi->second;
+        // Inside a move of several history entries.
+        const auto lo = std::prev(hi);
+        const int32_t inside = lo->second + (host_depth - lo->first);
+        return hi == m_depths.end() ? inside : (std::min)(inside, hi->second);
+    }
+
+    void Session::step_to(int32_t depth)
+    {
+        const int32_t now = m_game.depth();
+        if (depth >= 0 && now > depth) m_game.step_history(now - depth);
     }
 
     // Drives a client towards the host's puzzle: close another puzzle, open the target, load.
@@ -362,6 +520,11 @@ namespace session
         m_game.set_undo_floor(true);
         m_pending.clear();
         m_depth_mark = m_game.depth();
+        m_host_board = m_game.decode(m_target_snapshot);
+        m_host_board_exact = true;
+        m_depths.clear();
+        if (m_target_depth >= 0) m_depths[m_target_depth] = m_depth_mark;
+        m_boards.erase(m_boards.begin(), m_boards.upper_bound(m_target_seq));
         m_seq = m_target_seq;
         m_hash_sent_seq = 0;
         m_follow = Follow::Synced;
@@ -389,6 +552,18 @@ namespace session
             broadcast("CURS 0 " + std::to_string(m_epoch) + " " + payload);
         else if (m_my_id >= 0)
             m_transport->send(0, "CUR " + std::to_string(m_epoch) + " " + payload);
+    }
+
+    void Session::send_view(const std::string& payload)
+    {
+        if (is_host()) broadcast("VIEW " + payload);
+    }
+
+    void Session::send_walls(const std::string& payload)
+    {
+        if (!is_host()) return;
+        m_walls = payload;
+        broadcast("WALLS " + payload);
     }
 
     void Session::store_cursor(int pid, int epoch, const std::string& payload)
@@ -573,6 +748,7 @@ namespace session
                 m_transport->send(peer, "WELCOME " + std::to_string(peer) + " " + m_players[0] + " " + std::to_string(m_epoch) +
                                             " " + std::to_string(m_seq) + " " + kModVersion);
                 send_players();
+                if (!m_walls.empty()) m_transport->send(peer, "WALLS " + m_walls);
                 host_send_enter(peer);
                 for (const auto& [id, list] : m_done_raw) m_transport->send(peer, "DONES " + std::to_string(id) + " " + list);
                 note("player " + std::to_string(peer) + " joined: " + who + " (" + version + ")");
@@ -680,11 +856,13 @@ namespace session
             int epoch = 0, seq = 0;
             std::string puzzle, snap;
             in >> epoch >> seq >> puzzle >> snap;
+            if (!(in >> m_target_depth)) m_target_depth = -1;
             m_epoch = epoch;
             m_target_puzzle = puzzle;
             m_target_snapshot = snap;
             m_target_seq = seq;
             m_buffer.clear();
+            m_boards.clear();
             m_pending.clear();
             m_deferred_orders.clear();
             m_follow = Follow::Opening;
@@ -713,6 +891,13 @@ namespace session
             note("host closed the puzzle");
             client_follow_tick(); // closes it now unless it only just opened
         }
+        else if (cmd == "BOARD")
+        {
+            int epoch = 0, seq = 0;
+            HostBoard b{};
+            in >> epoch >> seq >> b.depth >> b.changes;
+            if (epoch == m_epoch && m_follow != Follow::Idle && !b.changes.empty()) m_boards[seq] = std::move(b);
+        }
         else if (cmd == "ORDER")
         {
             int epoch = 0, seq = 0, pid = 0, cseq = 0;
@@ -734,6 +919,14 @@ namespace session
             int pid = 0;
             in >> pid;
             if (pid != m_my_id) store_done(pid, rest());
+        }
+        else if (cmd == "VIEW")
+        {
+            if (m_game.host_view) m_game.host_view(rest());
+        }
+        else if (cmd == "WALLS")
+        {
+            if (m_game.host_walls) m_game.host_walls(rest());
         }
         else if (cmd == "CURS")
         {
@@ -804,7 +997,7 @@ namespace session
                 const int delta = (a.depth_after >= 0 ? a.depth_after : m_game.depth()) - m_depth_mark;
                 m_depth_mark += delta;
                 const int cseq = m_next_cseq++;
-                m_pending.push_back({cseq, a, delta});
+                m_pending.push_back({cseq, a, delta, m_depth_mark});
                 m_transport->send(0, "SUBMIT " + std::to_string(m_epoch) + " " + std::to_string(cseq) + " " + a.to_text());
                 ++m_stats.local_sent;
             }
@@ -898,7 +1091,7 @@ namespace session
         s += ",\"my_id\":" + std::to_string(m_my_id) + ",\"epoch\":" + std::to_string(m_epoch) + ",\"seq\":" + std::to_string(m_seq);
         s += ",\"puzzle\":\"" + json_escape(is_host() ? m_host_puzzle : m_target_puzzle) + "\",\"follow\":\"" + follow + "\"";
         s += ",\"pending\":" + std::to_string(m_pending.size()) + ",\"buffered\":" + std::to_string(m_buffer.size());
-        s += ",\"rollbacks\":" + std::to_string(m_stats.rollbacks) + ",\"desyncs\":" + std::to_string(m_stats.desyncs) + ",\"resyncs\":" + std::to_string(m_stats.resyncs) + ",\"deferred\":" + std::to_string(m_deferred_submits.size() + m_deferred_orders.size());
+        s += ",\"rollbacks\":" + std::to_string(m_stats.rollbacks) + ",\"desyncs\":" + std::to_string(m_stats.desyncs) + ",\"resyncs\":" + std::to_string(m_stats.resyncs) + ",\"corrections\":" + std::to_string(m_stats.corrections) + ",\"deferred\":" + std::to_string(m_deferred_submits.size() + m_deferred_orders.size());
         s += ",\"syncs\":" + std::to_string(m_stats.syncs);
         s += ",\"remote_applied\":" + std::to_string(m_stats.remote_applied) + ",\"local_sent\":" + std::to_string(m_stats.local_sent);
         s += ",\"players\":{";

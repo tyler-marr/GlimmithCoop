@@ -4,11 +4,13 @@
 #   run-game.ps1 -Quit           # quit a running game through the bridge
 #   run-game.ps1 -Dlc -SaveSlot SaveFile3   # the DLC campaign (it has its own three slots)
 #   run-game.ps1 -NoLoad         # stop at the main menu
+#   run-game.ps1 -Attach         # only load the save, in a game already at the main menu (sandbox.ps1)
 param(
     [string]$SaveSlot = "SaveFile1",
     [switch]$NoLoad,
     [switch]$Quit,
     [switch]$Dlc,
+    [switch]$Attach,
     [int]$TimeoutSec = 180
 )
 $ErrorActionPreference = "Stop"
@@ -25,6 +27,7 @@ function WaitFor([scriptblock]$cond, [string]$what) {
 }
 
 if ($Quit) {
+    if ($env:GCOOP_TEST) { throw "use sandbox.ps1 $env:GCOOP_TEST -Quit" }
     if (-not (Get-Process Geri-Win64-Shipping -ErrorAction SilentlyContinue)) { "game not running"; return }
     $pc = (Bridge @("find", "GeriPlayerController")).objects[0] -replace '^.* @ ', ''
     Bridge @("call", "/Script/Engine.Default__KismetSystemLibrary", "QuitGame", $pc, $pc, "0", "false") | Out-Null
@@ -33,9 +36,11 @@ if ($Quit) {
     return
 }
 
+if (-not $Attach) {
 if (Get-Process Geri-Win64-Shipping -ErrorAction SilentlyContinue) { throw "game already running; use -Quit first" }
 & powershell -ExecutionPolicy Bypass -File (Join-Path (Split-Path $tools) "deploy.ps1")
 Start-Process "steam://rungameid/4160210"
+}
 WaitFor { (Bridge @("ping")).ok } "the test bridge"
 "bridge up: $((Bridge @('ping')) | ConvertTo-Json -Compress)"
 if ($NoLoad) { return }

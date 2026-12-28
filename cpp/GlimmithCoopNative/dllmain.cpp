@@ -9,11 +9,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <deque>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <string>
+#include <set>
+#include <sstream>
 #include <vector>
 
 #include <DynamicOutput/DynamicOutput.hpp>
@@ -467,7 +471,7 @@ class GlimmithCoopNative : public CppUserModBase
     uint8_t m_hold_left{1};                                           // hold test command
 
     // Co-op buttons added to the pause menu (WBP_EscapeMenu): Host / Invite / Leave.
-    enum class MenuAction { Host, Invite, Leave, Update };
+    enum class MenuAction { Progress, Host, Invite, Follow, Leave, Update };
     struct MenuButton
     {
         UObject* widget;  // the WBP_MenuButton
@@ -640,6 +644,10 @@ class GlimmithCoopNative : public CppUserModBase
         for (auto* n : names) m_events.emplace_back(n, FNAME_Add);
         m_fn_menu_opened = FName(STR("BP_EscapeMenuOpened"), FNAME_Add);
         m_fn_construct = FName(STR("Construct"), FNAME_Add);
+        m_fn_unlock = FName(STR("Unlock"), FNAME_Add);
+        m_fn_slots[0] = FName(STR("BndEvt__WBP_MainMenu_Button_80_K2Node_ComponentBoundEvent_0_OnButtonClickedEvent__DelegateSignature"), FNAME_Add);
+        m_fn_slots[1] = FName(STR("BndEvt__WBP_MainMenu_Slot2_K2Node_ComponentBoundEvent_1_OnButtonClickedEvent__DelegateSignature"), FNAME_Add);
+        m_fn_slots[2] = FName(STR("BndEvt__WBP_MainMenu_Slot3_K2Node_ComponentBoundEvent_2_OnButtonClickedEvent__DelegateSignature"), FNAME_Add);
         m_fn_draw_hud = FName(STR("ReceiveDrawHUD"), FNAME_Add);
         m_fn_on_paint = FName(STR("OnPaint"), FNAME_Add);
         m_fn_menu_click = FName(STR("BndEvt__WBP_MenuButton_Button_109_K2Node_ComponentBoundEvent_2_OnButtonClickedEvent__DelegateSignature"), FNAME_Add);
@@ -670,6 +678,7 @@ class GlimmithCoopNative : public CppUserModBase
                 {
                     if (context && context == m_paint_enabled_widget && parms) paint_puzzle_overlay(context, function, parms);
                     else if (context && context == m_map_overlay && parms) paint_map_overlay(function, parms);
+                    else if (context && context == m_progress_overlay && parms) paint_progress(function, parms);
                     return;
                 }
                 if (fn == m_fn_draw_hud)
@@ -677,8 +686,17 @@ class GlimmithCoopNative : public CppUserModBase
                     draw_overlay(context); // still inside AHUD::DrawHUD: the canvas is valid
                     return;
                 }
+                for (int i = 0; i < 3; ++i)
+                    if (fn == m_fn_slots[i] && context && context->GetClassPrivate()->GetName() == STR("WBP_MainMenu_C")) m_slot = i + 1;
+                if (fn == m_fn_unlock)
+                {
+                    // The game opened this wall itself (solved here): it's ours to keep now.
+                    std::erase_if(m_opened_walls, [&](const OpenedWall& w) { return w.actor.Get() == context; });
+                    return;
+                }
                 if (fn == m_fn_menu_opened)
                 {
+                    m_progress_open = false;
                     m_queue.post([this, context] { inject_menu_buttons(context); });
                     return;
                 }
@@ -727,7 +745,8 @@ class GlimmithCoopNative : public CppUserModBase
         m_started_ms = GetTickCount64();
         if (const int n = gcoop::update::remove_leftovers())
             Output::send<LogLevel::Verbose>(STR("[GCoopN] update: removed {} file(s) left from the last update\n"), n);
-        m_steam_ok = steam::load(m_steam_error);
+        if (gcoop::test_copy_name().empty()) m_steam_ok = steam::load(m_steam_error);
+        else m_steam_error = "off in a test copy";
         if (m_steam_ok)
         {
             Output::send<LogLevel::Verbose>(STR("[GCoopN] steam: {} ({})\n"), widen(steam::my_name()), steam::my_id());
@@ -891,11 +910,29 @@ class GlimmithCoopNative : public CppUserModBase
         const uint64_t now = GetTickCount64();
         if (now - m_map_overlay_tried < 250) return;
         m_map_overlay_tried = now;
+        auto* w = create_overlay(pc, 50);
+        if (!w)
+        {
+            if (!m_map_overlay_failed) Output::send<LogLevel::Warning>(STR("[GCoopN] map overlay: not ready yet, will retry\n"));
+            m_map_overlay_failed = true;
+            return;
+        }
+        m_map_overlay_failed = false;
+        m_map_overlay = w;
+        m_map_overlay_pc = pc;
+        m_map_overlay_made = GetTickCount64();
+        m_project_widget.bind(resolve_object("/Script/UMG.Default__WidgetLayoutLibrary"), STR("ProjectWorldLocationToWidgetPosition"));
+        Output::send<LogLevel::Verbose>(STR("[GCoopN] map overlay created\n"));
+    }
+
+    // An empty full-screen widget to draw on, which lets clicks through. Null while a map loads.
+    UObject* create_overlay(UObject* pc, int32_t z_order)
+    {
         auto* lib = resolve_object("/Script/UMG.Default__WidgetBlueprintLibrary");
         auto* cls = UObjectGlobals::StaticFindObject<UClass*>(nullptr, nullptr, STR("/Script/UMG.UserWidget"));
-        if (!lib || !cls) return;
+        if (!lib || !cls) return nullptr;
         hud::ParamCall create;
-        if (!create.bind(lib, STR("Create"))) return;
+        if (!create.bind(lib, STR("Create"))) return nullptr;
         create.set<UObject*>(STR("WorldContextObject"), pc);
         create.set<UObject*>(STR("WidgetType"), cls);
         create.set<UObject*>(STR("OwningPlayer"), pc);
@@ -905,13 +942,7 @@ class GlimmithCoopNative : public CppUserModBase
         create.call(lib);
         flags = saved;
         auto* w = create.get<UObject*>(STR("ReturnValue"));
-        if (!w)
-        {
-            if (!m_map_overlay_failed) Output::send<LogLevel::Warning>(STR("[GCoopN] map overlay: not ready yet, will retry\n"));
-            m_map_overlay_failed = true;
-            return;
-        }
-        m_map_overlay_failed = false;
+        if (!w) return nullptr;
         // Nothing the GC sees holds this widget (the viewport keeps only its Slate side), so
         // without this it is collected about a minute later and m_map_overlay dangles.
         w->SetRootSet();
@@ -920,12 +951,8 @@ class GlimmithCoopNative : public CppUserModBase
                 static_cast<FBoolProperty*>(p)->SetPropertyValueInContainer(w, true);
         hud::ParamCall vis, add;
         if (vis.bind(w, STR("SetVisibility"))) { vis.set<uint8_t>(STR("InVisibility"), 3); vis.call(w); } // HitTestInvisible
-        if (add.bind(w, STR("AddToViewport"))) { add.set<int32_t>(STR("ZOrder"), 50); add.call(w); }
-        m_map_overlay = w;
-        m_map_overlay_pc = pc;
-        m_map_overlay_made = GetTickCount64();
-        m_project_widget.bind(resolve_object("/Script/UMG.Default__WidgetLayoutLibrary"), STR("ProjectWorldLocationToWidgetPosition"));
-        Output::send<LogLevel::Verbose>(STR("[GCoopN] map overlay created\n"));
+        if (add.bind(w, STR("AddToViewport"))) { add.set<int32_t>(STR("ZOrder"), z_order); add.call(w); }
+        return w;
     }
     UObject* m_map_overlay{nullptr};
     UObject* m_map_overlay_pc{nullptr};
@@ -1052,7 +1079,8 @@ class GlimmithCoopNative : public CppUserModBase
     void* m_palette_grid{nullptr};
     size_t m_palette_players{0};
 
-    static std::vector<int32_t> read_int_set(const void* set)
+    // Values in the set's own order (the order auto colour counts through them), or sorted.
+    static std::vector<int32_t> read_int_set(const void* set, bool sorted = true)
     {
         std::vector<int32_t> out;
         const auto s = reinterpret_cast<uintptr_t>(set);
@@ -1065,7 +1093,7 @@ class GlimmithCoopNative : public CppUserModBase
         for (int32_t i = 0; i < num && i < num_bits; ++i)
             if ((game::read<uint32_t>(bits + (i / 32) * 4) >> (i % 32)) & 1)
                 out.push_back(game::read<int32_t>(data + static_cast<uintptr_t>(i) * 12)); // TSetElement<int32>: value, hash next, hash index
-        std::sort(out.begin(), out.end());
+        if (sorted) std::sort(out.begin(), out.end());
         return out;
     }
 
@@ -1094,12 +1122,17 @@ class GlimmithCoopNative : public CppUserModBase
             m_palette_grid = grid;
             m_palette_players = m_session->players().size();
             m_palette_last = colors;
-            if (m_session->is_host()) push_palette(colors, gw);
+            if (m_session->is_host())
+            {
+                apply_palette(colors); // same order as everyone gets
+                push_palette(colors, gw);
+            }
             return;
         }
         if (colors != m_palette_last)
         {
             m_palette_last = colors;
+            apply_palette(colors);
             push_palette(colors, gw);
         }
     }
@@ -1110,11 +1143,17 @@ class GlimmithCoopNative : public CppUserModBase
         if (!ui) return gcoop::json_error("no puzzle UI");
         auto* set_fn = ui->GetFunctionByNameInChain(STR("BP_SetPaletteColor"));
         if (!set_fn) return gcoop::json_error("missing BP_SetPaletteColor");
-        const auto current = read_int_set(reinterpret_cast<uint8_t*>(ui) + kUiCustomPalette);
-        for (int32_t c : current)
-            if (!std::binary_search(target.begin(), target.end(), c)) invoke(ui, set_fn, {std::to_string(c), "false"});
-        for (int32_t c : target)
-            if (!std::binary_search(current.begin(), current.end(), c)) invoke(ui, set_fn, {std::to_string(c), "true"});
+        // The same colours switched on in another order give other auto colours, so the set is
+        // always filled in ascending order. Emptying it from the back makes the set hand out its
+        // slots from the front again.
+        const auto current = read_int_set(reinterpret_cast<uint8_t*>(ui) + kUiCustomPalette, false);
+        if (current == target)
+        {
+            m_palette_last = target;
+            return "{\"ok\":true}";
+        }
+        for (auto it = current.rbegin(); it != current.rend(); ++it) invoke(ui, set_fn, {std::to_string(*it), "false"});
+        for (int32_t c : target) invoke(ui, set_fn, {std::to_string(c), "true"});
         if (auto* upd = ui->GetFunctionByNameInChain(STR("BPI_UpdatePalette"))) invoke(ui, upd, {});
         m_palette_last = read_int_set(reinterpret_cast<uint8_t*>(ui) + kUiCustomPalette); // not an echo
         return "{\"ok\":true}";
@@ -1556,7 +1595,8 @@ class GlimmithCoopNative : public CppUserModBase
         const bool wrap = tmpl_scale && tmpl_size && tmpl_scale->GetClassPrivate()->GetName() == STR("ScaleBox") &&
                           tmpl_size->GetClassPrivate()->GetName() == STR("SizeBox");
         const std::pair<MenuAction, const wchar_t*> specs[] = {
-            {MenuAction::Host, L"Host co-op"}, {MenuAction::Invite, L"Invite friends"}, {MenuAction::Leave, L"Leave co-op"},
+            {MenuAction::Progress, L"Puzzle progress"}, {MenuAction::Host, L"Host co-op"}, {MenuAction::Invite, L"Invite friends"},
+            {MenuAction::Follow, L"Follow host's view"}, {MenuAction::Leave, L"Leave co-op"},
             {MenuAction::Update, L"Update GlimmithCoop"}};
         for (const auto& [action, label] : specs)
         {
@@ -1609,8 +1649,16 @@ class GlimmithCoopNative : public CppUserModBase
             bool show = false;
             switch (b.action)
             {
+            case MenuAction::Progress:
+                show = true;
+                set_text_block(ptr_prop(b.widget, STR("ButtonText")), m_progress_open ? L"Hide progress" : L"Puzzle progress", b.widget);
+                break;
             case MenuAction::Host: show = steam && !active; break;
             case MenuAction::Invite: show = steam && host && m_lobby->id() != 0; break;
+            case MenuAction::Follow:
+                show = active && !host;
+                set_text_block(ptr_prop(b.widget, STR("ButtonText")), m_follow_view ? L"Stop following view" : L"Follow host's view", b.widget);
+                break;
             case MenuAction::Leave:
                 show = active;
                 set_text_block(ptr_prop(b.widget, STR("ButtonText")), host ? L"End co-op" : L"Leave co-op", b.widget);
@@ -1662,9 +1710,23 @@ class GlimmithCoopNative : public CppUserModBase
             update_menu_buttons();
             return;
         }
+        if (action == MenuAction::Progress)
+        {
+            m_progress_open = !m_progress_open;
+            m_progress_at = 0;
+            update_menu_buttons();
+            return;
+        }
+        if (action == MenuAction::Follow)
+        {
+            set_follow_view(!m_follow_view);
+            return;
+        }
         if (!m_steam_ok || !m_lobby) return;
         switch (action)
         {
+        case MenuAction::Progress:
+        case MenuAction::Follow: break;
         case MenuAction::Host:
             m_session->leave();
             m_invite_after_host = true;
@@ -1699,7 +1761,19 @@ class GlimmithCoopNative : public CppUserModBase
         }
         if (m_session && m_session->active()) m_session->tick(m_recorder.drain());
         cursor_tick(now_ms);
+        {
+            LARGE_INTEGER t0, t1, hz;
+            QueryPerformanceCounter(&t0);
+            view_tick(now_ms);
+            QueryPerformanceCounter(&t1);
+            QueryPerformanceFrequency(&hz);
+            const double us = 1e6 * static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(hz.QuadPart);
+            m_view_us += us;
+            m_view_us_max = (std::max)(m_view_us_max, us);
+            ++m_view_ticks;
+        }
         update_tick();
+        progress_tick();
 
         // Keep the pause-menu buttons in step with the session (it can end on its own, e.g. the
         // host leaves): refresh whenever active/host state changes.
@@ -1709,6 +1783,703 @@ class GlimmithCoopNative : public CppUserModBase
             m_menu_state = state;
             if (!m_menu_buttons.empty()) update_menu_buttons();
         }
+    }
+
+    // ---------------- puzzle progress ----------------
+    // The map's areas are its PuzzleCounters (the stained glass windows): a name and the puzzles that
+    // count for it. Solved puzzles per player come from the DONE lists. Windows that count other
+    // windows (the finales) have no puzzles of their own and are left out.
+    struct Area
+    {
+        std::wstring name;
+        std::vector<std::string> stems;
+        float x;
+    };
+    struct ProgressRow
+    {
+        std::wstring name;
+        std::vector<int> solved; // per column; -1 unknown
+        int total;
+    };
+    std::vector<Area> m_areas;
+    FWeakObjectPtr m_areas_pc;
+    std::vector<std::pair<int, std::wstring>> m_progress_players; // columns: id, name
+    std::vector<ProgressRow> m_progress_rows;                     // the last one is the total
+    uint64_t m_progress_at{0};
+    bool m_progress_open{false};
+    UObject* m_progress_overlay{nullptr};
+    FWeakObjectPtr m_progress_overlay_pc;
+
+    void build_areas()
+    {
+        auto* pc = cached(s_view_pc, STR("PlayerController"));
+        if (!m_areas.empty() && m_areas_pc.Get() == pc) return;
+        m_areas.clear();
+        m_areas_pc = FWeakObjectPtr(pc);
+        auto* text_lib = resolve_object("/Script/Engine.Default__KismetTextLibrary");
+        for (auto* c : all_instances_of(STR("/Script/Geri.PuzzleCounter")))
+        {
+            auto* cubes = find_prop(c, STR("prerequisites"));
+            auto* name = find_prop(c, STR("AreaName"));
+            auto* root = ptr_prop(c, STR("RootComponent"));
+            auto* loc = find_prop(root, STR("RelativeLocation"));
+            if (!cubes || !name || !loc) continue;
+            Area area{};
+            std::set<std::string> stems;
+            for (auto* cube : game::read_tarray<UObject*>(c, static_cast<size_t>(cubes->GetOffset_ForInternal())))
+                if (cube) stems.insert(puzzle_stem(puzzle_path(cube)));
+            if (stems.empty()) continue;
+            area.stems.assign(stems.begin(), stems.end());
+            hud::ParamCall to_string;
+            if (to_string.bind(text_lib, STR("Conv_TextToString")))
+            {
+                if (auto* p = to_string.param(STR("InText")))
+                    std::memcpy(p, reinterpret_cast<uint8_t*>(c) + name->GetOffset_ForInternal(), static_cast<size_t>(name->GetSize()));
+                to_string.call(text_lib);
+                if (auto* p = to_string.param(STR("ReturnValue"))) area.name = widen(read_fstring(p, 0));
+            }
+            if (area.name.empty()) area.name = c->GetName();
+            area.x = *reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(root) + loc->GetOffset_ForInternal());
+            m_areas.push_back(std::move(area));
+        }
+        // Both maps run from east to west, so this is roughly the order they are played in.
+        std::sort(m_areas.begin(), m_areas.end(), [](const Area& a, const Area& b) { return a.x > b.x; });
+    }
+
+    void refresh_progress(bool force = false)
+    {
+        const uint64_t now = GetTickCount64();
+        if (!force && now - m_progress_at < 1000) return;
+        m_progress_at = now;
+        build_areas();
+        std::set<std::string> mine;
+        std::istringstream list(my_done_list());
+        for (std::string s; std::getline(list, s, ',');) mine.insert(s);
+        const bool active = m_session && m_session->active();
+        std::vector<const std::set<std::string>*> sets;
+        m_progress_players.clear();
+        if (active)
+            for (const auto& [pid, name] : m_session->players())
+            {
+                m_progress_players.emplace_back(pid, widen(name));
+                const auto it = m_session->done().find(pid);
+                sets.push_back(pid == m_session->my_id() ? &mine : it == m_session->done().end() ? nullptr : &it->second);
+            }
+        if (sets.empty())
+        {
+            m_progress_players.emplace_back(0, L"You");
+            sets.push_back(&mine);
+        }
+        m_progress_rows.clear();
+        std::set<std::string> all;
+        for (const auto& area : m_areas)
+        {
+            m_progress_rows.push_back(count_row(area.name, area.stems, sets));
+            all.insert(area.stems.begin(), area.stems.end());
+        }
+        m_progress_rows.push_back(count_row(L"Total", {all.begin(), all.end()}, sets)); // a puzzle can count for two areas
+    }
+
+    static ProgressRow count_row(const std::wstring& name, const std::vector<std::string>& stems, const std::vector<const std::set<std::string>*>& sets)
+    {
+        ProgressRow row{name, {}, static_cast<int>(stems.size())};
+        for (const auto* set : sets)
+            row.solved.push_back(set ? static_cast<int>(std::count_if(stems.begin(), stems.end(), [&](const auto& s) { return set->count(s) > 0; })) : -1);
+        return row;
+    }
+
+    // Keeps the panel's widget (above the menu) only while the panel is open.
+    void progress_tick()
+    {
+        auto* pc = cached(s_view_pc, STR("PlayerController"));
+        const bool want = m_progress_open && menu_open();
+        if (m_progress_overlay && (!want || m_progress_overlay_pc.Get() != pc))
+        {
+            hud::ParamCall remove;
+            if (remove.bind(m_progress_overlay, STR("RemoveFromParent"))) remove.call(m_progress_overlay);
+            m_progress_overlay->ClearRootSet();
+            m_progress_overlay = nullptr;
+        }
+        if (!want || m_progress_overlay || !pc) return;
+        ensure_paint_hook();
+        m_progress_overlay = create_overlay(pc, 1000);
+        m_progress_overlay_pc = FWeakObjectPtr(pc);
+    }
+
+    void paint_progress(UFunction* on_paint, void* parms)
+    {
+        if (!m_wpainter.ok() && !m_wpainter.bind(resolve_object("/Script/UMG.Default__WidgetBlueprintLibrary"))) return;
+        uint8_t* ctx = nullptr;
+        size_t ctx_size = 0;
+        for (FProperty* p : TFieldRange<FProperty>(on_paint, EFieldIterationFlags::None))
+            if (p->GetName() == STR("Context"))
+            {
+                ctx = static_cast<uint8_t*>(parms) + p->GetOffset_ForInternal();
+                ctx_size = static_cast<size_t>(p->GetSize());
+            }
+        if (!ctx || !m_progress_open) return;
+        refresh_progress();
+        // Areas somebody has started, and one line for the rest.
+        std::vector<const ProgressRow*> rows;
+        for (size_t i = 0; i + 1 < m_progress_rows.size(); ++i)
+            if (std::any_of(m_progress_rows[i].solved.begin(), m_progress_rows[i].solved.end(), [](int n) { return n > 0; })) rows.push_back(&m_progress_rows[i]);
+        const size_t rest = m_progress_rows.size() - 1 - rows.size();
+
+        float size[2];
+        paint_size(ctx, size);
+        const float cols = static_cast<float>(m_progress_players.size());
+        const float lines = static_cast<float>(rows.size()) + 3.6f + (rest ? 1.0f : 0.0f);
+        const float line_h = (std::min)(40.0f, size[1] * 0.92f / lines);
+        const int32_t font = static_cast<int32_t>((std::min)(22.0f, line_h * 0.62f));
+        const float f = static_cast<float>(font), left = size[0] * 0.34f, room = size[0] * 0.64f;
+        const float total_w = f * 5;
+        const float col_w = (std::min)(f * 8, (room - f * 15 - total_w - f * 2) / cols);
+        // At least wide enough to cover the game's logo.
+        const float name_w = (std::max)(f * 15, size[0] * 0.46f - col_w * cols - total_w - f * 2);
+        const float w = name_w + col_w * cols + total_w + f * 2, h = line_h * lines;
+        const float x0 = left + (room - w) / 2, y0 = (size[1] - h) / 2;
+        const hud::Color paper{0.93f, 0.86f, 0.76f, 1}, ink{0.03f, 0.03f, 0.05f, 1}, faint{0.25f, 0.22f, 0.20f, 1};
+        // A filled box is a stack of thin lines: a line's ends stick out by half its thickness.
+        const auto box = [&](float x, float y, float bw, float bh, hud::Color c) {
+            const int n = (std::max)(1, static_cast<int>(std::ceil(bh / 8)));
+            const float t = bh / static_cast<float>(n);
+            for (int i = 0; i < n; ++i)
+            {
+                const float yc = y + t * (static_cast<float>(i) + 0.5f);
+                m_wpainter.line(ctx, ctx_size, x + t / 2, yc, x + bw - t / 2, yc, c, t);
+            }
+        };
+        const auto write = [&](const std::wstring& t, float x, float y, hud::Color c) { m_wpainter.text_font(ctx, ctx_size, game_text(t), x, y + (line_h - f * 1.5f) / 2, label_font(), font, c); };
+        const auto centred = [&](const std::wstring& t, float x, float y, hud::Color c) { write(t, x - static_cast<float>(t.size()) * f * 0.29f, y, c); };
+        box(x0 - 3, y0 - 3, w + 6, h + 6, ink);
+        box(x0, y0, w, h, paper);
+        for (float x : {x0 - 1.5f, x0 + w + 1.5f}) m_wpainter.line(ctx, ctx_size, x, y0 - 1.5f, x, y0 + h + 1.5f, ink, 2);
+        const float nx = x0 + f, cx = nx + name_w + col_w / 2, tx = nx + name_w + col_w * cols + total_w / 2 - f * 0.5f;
+        float y = y0 + line_h * 0.35f;
+        write(L"Area", nx, y, faint);
+        const size_t fit = static_cast<size_t>((std::max)(3.0f, col_w * 0.8f / (f * 0.71f)));
+        for (size_t i = 0; i < m_progress_players.size(); ++i)
+        {
+            const auto& [pid, name] = m_progress_players[i];
+            const float x = cx + col_w * static_cast<float>(i);
+            centred(name.size() > fit ? name.substr(0, fit - 1) + L"\u2026" : name, x, y, ink);
+            box(x - col_w * 0.36f, y + line_h * 1.02f, col_w * 0.72f, 3, player_color(pid));
+        }
+        centred(L"Puzzles", tx, y, faint);
+        y += line_h * 1.35f;
+        const auto row_out = [&](const ProgressRow& row) {
+            write(row.name, nx, y, ink);
+            for (size_t i = 0; i < row.solved.size(); ++i)
+                centred(row.solved[i] < 0 ? L"?" : std::to_wstring(row.solved[i]), cx + col_w * static_cast<float>(i), y, row.solved[i] ? ink : faint);
+            centred(std::to_wstring(row.total), tx, y, faint);
+            y += line_h;
+        };
+        for (const auto* row : rows) row_out(*row);
+        if (rest)
+        {
+            write(std::to_wstring(rest) + (rest == 1 ? L" area not started" : L" areas not started"), nx, y, faint);
+            y += line_h;
+        }
+        y += line_h * 0.22f;
+        box(nx, y, w - f * 2, 1.5f, faint);
+        y += line_h * 0.18f;
+        if (!m_progress_rows.empty()) row_out(m_progress_rows.back());
+    }
+
+    // ---------------- shared map view and walls ----------------
+    // The map camera is GeriMapCamera: its root's position, its controller's yaw, and the spring
+    // arm's length (zoom). Regions a save hasn't reached are closed by BP_FogOfWar actors: a
+    // visible fog mesh (Sphere) and an invisible blocker (Cylinder); an opened one has both
+    // switched off. For guests the mod switches off those the host has open, and back on when
+    // co-op ends. Never through the wall's own Unlock: that is the save's and achievements' way.
+    struct MapView
+    {
+        float x{}, y{}, z{}, yaw{}, zoom{};
+    };
+    struct OpenedWall
+    {
+        FWeakObjectPtr actor;
+        std::string name;
+        struct Part { FWeakObjectPtr comp; bool visible; uint8_t collision; };
+        std::vector<Part> parts;
+    };
+    std::vector<OpenedWall> m_opened_walls;
+    std::string m_view_map;           // the campaign map we're on ("" none)
+    UObject* m_view_pc{nullptr};
+    std::string m_host_map, m_host_wall_map;
+    std::set<std::string> m_host_open;
+    MapView m_host_view, m_last_set, m_home;
+    bool m_has_home{false}, m_has_last_set{false}, m_follow_view{false}, m_jump_wanted{false}, m_had_shared{false}, m_was_client{false};
+    uint64_t m_host_view_at{0}, m_jump_since{0}, m_last_view_ms{0}, m_last_walls_ms{0}, m_last_follow_ms{0}, m_off_puzzle_since{0};
+    std::string m_last_view_payload;
+    FName m_fn_unlock;
+    FName m_fn_slots[3];
+    int m_slot{0};             // save slot last picked in the main menu (0 unknown)
+    uint64_t m_note_since{0};  // walls are closed again since then (FILETIME); the note can go after the next save
+    uint64_t m_last_note_ms{0};
+
+    template<typename T>
+    static T call_value(UObject* obj, const CharType* fn)
+    {
+        hud::ParamCall c;
+        if (!c.bind(obj, fn)) return T{};
+        c.call(obj);
+        return c.get<T>(STR("ReturnValue"));
+    }
+
+    // Searching all objects takes ~0.1 ms, too long for every frame: remember what was found.
+    static UObject* cached(FWeakObjectPtr& at, const CharType* cls)
+    {
+        if (auto* o = at.Get()) return o;
+        auto* o = UObjectGlobals::FindFirstOf(cls);
+        at = FWeakObjectPtr(o);
+        return o;
+    }
+    static inline FWeakObjectPtr s_map_camera, s_view_pc;
+    static UObject* map_camera() { return cached(s_map_camera, STR("GeriMapCamera")); }
+
+    // Where the camera's values are, looked up once per camera (by name takes ~0.1 ms).
+    struct CameraRefs
+    {
+        FWeakObjectPtr cam, root, arm;
+        float *location{}, *rotation{}, *length{}, *zoom{};
+        float min_zoom{}, max_zoom{};
+        UObject** puzzle{};
+    };
+    static inline CameraRefs s_camera;
+
+    static const CameraRefs* camera_refs()
+    {
+        auto* cam = map_camera();
+        if (!cam) return nullptr;
+        if (s_camera.cam.Get() == cam && s_camera.root.Get() && s_camera.arm.Get()) return &s_camera;
+        s_camera = {};
+        auto* root = ptr_prop(cam, STR("RootComponent"));
+        auto* arm = ptr_prop(cam, STR("SpringArmComponent"));
+        const auto at = [](UObject* o, const CharType* name) -> uint8_t* {
+            auto* p = find_prop(o, name);
+            return p ? reinterpret_cast<uint8_t*>(o) + p->GetOffset_ForInternal() : nullptr;
+        };
+        CameraRefs c;
+        c.location = reinterpret_cast<float*>(at(root, STR("RelativeLocation")));
+        c.rotation = reinterpret_cast<float*>(at(root, STR("RelativeRotation")));
+        c.length = reinterpret_cast<float*>(at(arm, STR("TargetArmLength")));
+        if (!c.location || !c.rotation || !c.length) return nullptr;
+        // The zoom the player asked for: a private float just before PuzzleActor (found
+        // 2026-12-28); the game sets the spring arm from it every frame.
+        auto* puzzle = at(cam, STR("PuzzleActor"));
+        const auto* lo = reinterpret_cast<const float*>(at(cam, STR("minZoom")));
+        const auto* hi = reinterpret_cast<const float*>(at(cam, STR("maxZoom")));
+        c.puzzle = reinterpret_cast<UObject**>(puzzle);
+        if (puzzle && lo && hi)
+        {
+            c.zoom = reinterpret_cast<float*>(puzzle - 8);
+            c.min_zoom = *lo;
+            c.max_zoom = *hi;
+        }
+        c.cam = FWeakObjectPtr(cam);
+        c.root = FWeakObjectPtr(root);
+        c.arm = FWeakObjectPtr(arm);
+        s_camera = c;
+        return &s_camera;
+    }
+
+    // Null if the value there doesn't look like a zoom.
+    static float* zoom_target(const CameraRefs& c)
+    {
+        return c.zoom && *c.zoom >= c.min_zoom - 1 && *c.zoom <= c.max_zoom + 1 ? c.zoom : nullptr;
+    }
+
+    static bool read_view(MapView& v)
+    {
+        const auto* c = camera_refs();
+        if (!c) return false;
+        std::memcpy(&v.x, c->location, 12);
+        v.yaw = c->rotation[1];
+        const float* z = zoom_target(*c);
+        v.zoom = z ? *z : *c->length;
+        return true;
+    }
+
+    static void write_view(const MapView& v)
+    {
+        auto* cam = map_camera();
+        const auto* refs = camera_refs();
+        hud::ParamCall move;
+        if (!refs || !move.bind(cam, STR("K2_SetActorLocation"))) return;
+        if (auto* p = move.param(STR("NewLocation"))) std::memcpy(p, &v.x, 12);
+        move.set<bool>(STR("bTeleport"), true);
+        move.call(cam);
+        MapView now;
+        if (read_view(now) && std::abs(now.yaw - v.yaw) > 0.1f)
+        {
+            auto* pc = ptr_prop(cam, STR("Controller"));
+            hud::ParamCall turn;
+            if (turn.bind(pc, STR("SetControlRotation")))
+            {
+                const float r[3] = {0, v.yaw, 0};
+                if (auto* p = turn.param(STR("NewRotation"))) std::memcpy(p, r, 12);
+                turn.call(pc);
+            }
+        }
+        if (float* z = zoom_target(*refs)) *z = v.zoom;
+        *refs->length = v.zoom;
+    }
+
+    static float distance(const MapView& a, const MapView& b) { return std::hypot(a.x - b.x, a.y - b.y); }
+
+    static std::vector<UObject*> wall_parts(UObject* wall)
+    {
+        std::vector<UObject*> out;
+        for (const CharType* n : {STR("Sphere"), STR("Cylinder")})
+            if (auto* c = ptr_prop(wall, n)) out.push_back(c);
+        return out;
+    }
+    static bool wall_closed(UObject* wall)
+    {
+        for (auto* c : wall_parts(wall))
+            if (call_value<uint8_t>(c, STR("GetCollisionEnabled")) != 0) return true;
+        return false;
+    }
+
+    // Is a closed wall between these two spots? (The walls are curtains between regions.)
+    static bool wall_between(const MapView& from, const MapView& to)
+    {
+        std::vector<UObject*> walls;
+        UObjectGlobals::FindAllOf(STR("BP_FogOfWar_C"), walls);
+        for (auto* w : walls)
+        {
+            if (!wall_closed(w)) continue;
+            for (auto* c : wall_parts(w))
+            {
+                hud::ParamCall trace;
+                if (!trace.bind(c, STR("K2_LineTraceComponent"))) continue;
+                for (bool back : {false, true}) // the meshes are one-sided
+                {
+                    trace.clear();
+                    if (auto* p = trace.param(STR("TraceStart"))) std::memcpy(p, back ? &to.x : &from.x, 12);
+                    if (auto* p = trace.param(STR("TraceEnd"))) std::memcpy(p, back ? &from.x : &to.x, 12);
+                    trace.set<bool>(STR("bTraceComplex"), true);
+                    trace.call(c);
+                    if (trace.get<bool>(STR("ReturnValue"))) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Where this player was on the map before co-op, i.e. somewhere their own save lets them be, is
+    // noted in a file (per map and save slot) while walls are open for them. The save remembers
+    // where the camera was, so after a crash or quit behind a wall the note puts it right the next
+    // time that slot is loaded. It stays until the game has saved once with the walls closed again.
+    std::wstring walls_note() const
+    {
+        HMODULE self{};
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&map_camera), &self);
+        wchar_t path[MAX_PATH]{};
+        GetModuleFileNameW(self, path, MAX_PATH);
+        return std::wstring(path) + L".walls-" + widen(m_view_map) + L"-" + std::to_wstring(m_slot);
+    }
+
+    static uint64_t filetime(const FILETIME& t) { return (static_cast<uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime; }
+
+    // When the loaded slot was last written (0 unknown).
+    uint64_t save_written()
+    {
+        auto* lib = resolve_object("/Script/Engine.Default__KismetSystemLibrary");
+        auto* fn = lib ? lib->GetFunctionByNameInChain(STR("GetProjectSavedDirectory")) : nullptr;
+        if (!fn || !m_slot) return 0;
+        const std::string out = invoke(lib, fn, {});
+        const std::string key = "\"ReturnValue\":\"";
+        const auto a = out.find(key);
+        const auto b = a == std::string::npos ? a : out.find('"', a + key.size());
+        if (b == std::string::npos) return 0;
+        const std::string file = out.substr(a + key.size(), b - a - key.size()) + "SaveGames/" + (m_view_map.rfind("DLC", 0) == 0 ? "DLC1_" : "") +
+                                 "SaveFile" + std::to_string(m_slot) + ".sav";
+        WIN32_FILE_ATTRIBUTE_DATA d{};
+        return GetFileAttributesExW(widen(file).c_str(), GetFileExInfoStandard, &d) ? filetime(d.ftLastWriteTime) : 0;
+    }
+
+    void note_tick(uint64_t now)
+    {
+        if (!m_note_since || !m_opened_walls.empty() || now - m_last_note_ms < 2000) return;
+        m_last_note_ms = now;
+        if (save_written() <= m_note_since) return;
+        m_note_since = 0;
+        DeleteFileW(walls_note().c_str());
+    }
+
+    void open_host_walls()
+    {
+        std::vector<UObject*> walls;
+        UObjectGlobals::FindAllOf(STR("BP_FogOfWar_C"), walls);
+        for (auto* w : walls)
+        {
+            const std::string name = narrow(w->GetName());
+            if (!m_host_open.count(name) || !wall_closed(w)) continue;
+            std::erase_if(m_opened_walls, [&](const OpenedWall& o) { return o.actor.Get() == w || !o.actor.Get(); });
+            OpenedWall o{FWeakObjectPtr(w), name, {}};
+            for (auto* c : wall_parts(w))
+            {
+                o.parts.push_back({FWeakObjectPtr(c), bool_prop(c, STR("bVisible")), call_value<uint8_t>(c, STR("GetCollisionEnabled"))});
+                set_wall_part(c, false, 0);
+            }
+            if (m_opened_walls.empty() && m_has_home)
+                std::ofstream(walls_note()) << m_view_map << " " << m_home.x << " " << m_home.y << " " << m_home.z << " " << m_home.yaw << " " << m_home.zoom;
+            m_opened_walls.push_back(std::move(o));
+            net_note("opened wall " + name + " (open for the host)");
+        }
+    }
+
+    static void set_wall_part(UObject* comp, bool visible, uint8_t collision)
+    {
+        if (auto* fn = comp->GetFunctionByNameInChain(STR("SetVisibility"))) invoke(comp, fn, {visible ? "true" : "false", "false"});
+        if (auto* fn = comp->GetFunctionByNameInChain(STR("SetCollisionEnabled"))) invoke(comp, fn, {std::to_string(collision)});
+    }
+
+    // Puts back every wall that isn't in `keep`.
+    void close_walls(const std::set<std::string>& keep)
+    {
+        const size_t before = m_opened_walls.size();
+        std::erase_if(m_opened_walls, [&](const OpenedWall& o) {
+            if (keep.count(o.name)) return false;
+            for (const auto& p : o.parts)
+                if (auto* c = p.comp.Get()) set_wall_part(c, p.visible, p.collision);
+            net_note("closed wall " + o.name + " again");
+            return true;
+        });
+        if (before != m_opened_walls.size()) leave_closed_region();
+    }
+
+    // If a closed wall is now between the player and where they were before co-op, put them back.
+    void leave_closed_region()
+    {
+        MapView v;
+        if (m_has_home && read_view(v) && wall_between(m_home, v))
+        {
+            write_view(m_home);
+            m_has_last_set = false;
+            net_note("moved the camera back to where it was before co-op (a region this save has closed)");
+        }
+        if (!m_opened_walls.empty()) return;
+        FILETIME t;
+        GetSystemTimeAsFileTime(&t);
+        m_note_since = filetime(t);
+    }
+
+    // After a crash or quit with walls open: home is in the file.
+    void recover_home()
+    {
+        std::ifstream in(walls_note());
+        std::string map;
+        MapView h;
+        if (!(in >> map >> h.x >> h.y >> h.z >> h.yaw >> h.zoom) || map != m_view_map) return;
+        in.close();
+        m_home = h;
+        m_has_home = true;
+        leave_closed_region();
+        m_has_home = false;
+    }
+
+    void on_host_view(const std::string& payload)
+    {
+        MapView v;
+        char map[64]{};
+        if (sscanf_s(payload.c_str(), "%63s %f %f %f %f %f", map, static_cast<unsigned>(sizeof(map)), &v.x, &v.y, &v.z, &v.yaw, &v.zoom) != 6) return;
+        for (float f : {v.x, v.y, v.z, v.yaw, v.zoom})
+            if (!std::isfinite(f) || std::abs(f) > 1e6f) return;
+        v.zoom = std::clamp(v.zoom, 500.0f, 20000.0f);
+        m_host_map = map;
+        m_host_view = v;
+        m_host_view_at = GetTickCount64();
+    }
+
+    void on_host_walls(const std::string& payload)
+    {
+        std::istringstream in(payload);
+        std::string list;
+        in >> m_host_wall_map >> list;
+        m_host_open.clear();
+        std::istringstream items(list);
+        for (std::string n; std::getline(items, n, ',');)
+            if (n != "-") m_host_open.insert(n);
+        m_last_walls_ms = 0;
+    }
+
+    void set_follow_view(bool on)
+    {
+        if (on && (!m_session || !m_session->active() || m_session->is_host())) on = false;
+        if (on == m_follow_view) return;
+        m_follow_view = on;
+        m_has_last_set = false;
+        post_notice(on ? "Following the host's view. Move the camera to stop." : "Stopped following the host's view.");
+        update_menu_buttons();
+    }
+
+    void view_tick(uint64_t now)
+    {
+        const bool client = m_session && m_session->active() && !m_session->is_host();
+        const bool hosting = m_session && m_session->active() && m_session->is_host();
+        if (client != m_was_client)
+        {
+            m_was_client = client;
+            m_had_shared = false;
+            m_host_view_at = 0;
+            m_jump_wanted = client; // start where the host is
+            m_jump_since = now;
+            m_last_view_ms = 0;
+            if (!client)
+            {
+                m_follow_view = false;
+                m_host_open.clear();
+                close_walls({});
+                m_has_home = false;
+            }
+        }
+        if (client)
+        {
+            // Back on the map after a puzzle we shared: start from the host's place again.
+            if (m_session->shared_board()) m_had_shared = true;
+            else if (!m_session->host_in_puzzle() && m_had_shared)
+            {
+                m_had_shared = false;
+                m_jump_wanted = true;
+                m_jump_since = now;
+            }
+            else if (m_session->host_in_puzzle() && m_had_shared) m_had_shared = m_jump_wanted = false; // left it on our own
+        }
+
+        // Which map is this? Only the campaign maps count, once they have started.
+        auto* pc = cached(s_view_pc, STR("PlayerController"));
+        if (pc != m_view_pc)
+        {
+            m_view_pc = pc;
+            m_view_map.clear();
+            m_opened_walls.clear(); // they went with the old map
+            m_has_home = false;
+            m_note_since = 0;
+            m_off_puzzle_since = now;
+        }
+        if (m_view_map.empty() && pc && now - m_off_puzzle_since > 2000)
+        {
+            m_off_puzzle_since = now;
+            std::string name = narrow(pc->GetFullName());
+            const auto dot = name.find('.'), slash = name.rfind('/', dot);
+            if (dot != std::string::npos && slash != std::string::npos) name = name.substr(slash + 1, dot - slash - 1);
+            if (name.find("Overworld") != std::string::npos && map_camera())
+            {
+                m_view_map = name;
+                recover_home();
+            }
+        }
+        if (!m_view_map.empty()) note_tick(now);
+        if (now < m_walk_until)
+        {
+            hud::ParamCall walk;
+            auto* cam = map_camera();
+            if (walk.bind(cam, STR("AddMovementInput")))
+            {
+                const float dir[3] = {m_walk_x, 0, 0};
+                if (auto* p = walk.param(STR("WorldDirection"))) std::memcpy(p, dir, 12);
+                walk.set<float>(STR("ScaleValue"), 1.0f);
+                walk.call(cam);
+            }
+        }
+        if (m_view_map.empty() || (!client && !hosting)) return;
+        if (client && !m_has_home) m_has_home = read_view(m_home);
+
+        if (now - m_last_walls_ms > 1000)
+        {
+            m_last_walls_ms = now;
+            if (hosting)
+            {
+                std::vector<UObject*> walls;
+                UObjectGlobals::FindAllOf(STR("BP_FogOfWar_C"), walls);
+                std::set<std::string> open;
+                for (auto* w : walls)
+                    if (!wall_closed(w)) open.insert(narrow(w->GetName()));
+                std::string s = m_view_map + " ";
+                for (const auto& n : open) s += (s.back() == ' ' ? "" : ",") + n;
+                if (open.empty()) s += "-";
+                if (s != m_session->sent_walls()) m_session->send_walls(s);
+            }
+            else
+            {
+                const std::set<std::string> none;
+                const auto& want = m_host_wall_map == m_view_map ? m_host_open : none;
+                close_walls(want);
+                if (!want.empty()) open_host_walls();
+            }
+        }
+
+        const auto* refs = camera_refs();
+        if (current_cube() || (refs && refs->puzzle && *refs->puzzle))
+        {
+            m_off_puzzle_since = now;
+            m_has_last_set = false;
+            return;
+        }
+        if (hosting)
+        {
+            if (now - m_last_view_ms < 50) return;
+            MapView v;
+            if (!read_view(v)) return;
+            char buf[128];
+            snprintf(buf, sizeof(buf), "%s %.0f %.0f %.0f %.1f %.0f", m_view_map.c_str(), v.x, v.y, v.z, v.yaw, v.zoom);
+            if (buf == m_last_view_payload && now - m_last_view_ms < 1000) return;
+            m_last_view_payload = buf;
+            m_last_view_ms = now;
+            m_session->send_view(buf);
+            return;
+        }
+
+        const bool fresh = m_host_view_at && m_host_map == m_view_map;
+        if (m_jump_wanted && fresh && m_host_view_at > m_jump_since && now - m_off_puzzle_since > 300)
+        {
+            m_jump_wanted = false;
+            m_has_last_set = false;
+            open_host_walls_now();
+            write_view(m_host_view);
+            net_note("moved the camera to the host's");
+        }
+        if (!m_follow_view || !fresh) return;
+        MapView v;
+        if (!read_view(v)) return;
+        if (m_has_last_set) m_drift = (std::max)(m_drift, distance(v, m_last_set));
+        if (m_has_last_set && (distance(v, m_last_set) > 1 || std::abs(v.zoom - m_last_set.zoom) > 1))
+        {
+            set_follow_view(false); // the player moved (nothing else does: measured drift is 0)
+            return;
+        }
+        // Already there: moving the camera costs 0.1-0.4 ms, so not for nothing. (Height is the game's.)
+        if (distance(v, m_host_view) < 1 && std::abs(v.zoom - m_host_view.zoom) < 1 && std::abs(v.yaw - m_host_view.yaw) < 0.1f)
+        {
+            if (!m_has_last_set) m_last_set = v; // else keep it, so small moves by the player add up
+            m_has_last_set = true;
+            m_last_follow_ms = now;
+            return;
+        }
+        const float dt = m_has_last_set ? (std::min)(0.1f, (now - m_last_follow_ms) / 1000.0f) : 0.016f;
+        m_last_follow_ms = now;
+        const float k = distance(v, m_host_view) > 15000 ? 1.0f : 1.0f - std::exp(-8.0f * dt);
+        MapView t = v;
+        t.x += (m_host_view.x - v.x) * k;
+        t.y += (m_host_view.y - v.y) * k;
+        t.z += (m_host_view.z - v.z) * k;
+        t.zoom += (m_host_view.zoom - v.zoom) * k;
+        t.yaw = m_host_view.yaw;
+        write_view(t);
+        m_last_set = t;
+        m_has_last_set = true;
+    }
+    double m_view_us{0}, m_view_us_max{0}; // time spent in view_tick (tests)
+    uint64_t m_view_ticks{0}, m_walk_until{0};
+    float m_walk_x{1};
+    float m_drift{0};                      // largest unasked camera move while following (tests)
+    void open_host_walls_now()
+    {
+        if (m_host_wall_map == m_view_map && !m_host_open.empty()) open_host_walls();
     }
 
     // ---------------- updates ----------------
@@ -2043,6 +2814,17 @@ class GlimmithCoopNative : public CppUserModBase
             game::g_applying_remote = false;
             return ok;
         };
+        api.board = [] {
+            auto* grid = current_grid();
+            return grid ? game::board_snapshot(grid) : std::vector<uint8_t>{};
+        };
+        api.set_board = [](const std::vector<uint8_t>& board) {
+            game::g_applying_remote = true;
+            const bool ok = game::load_board_snapshot(current_grid(), board);
+            game::g_applying_remote = false;
+            return ok;
+        };
+        api.decode = [](const std::string& b64) { return base64_decode(b64); };
         api.puzzle_on_map = [this](const std::string& path) {
             using OnMap = session::GameApi::OnMap;
             auto* cube = find_cube_by_path(path);
@@ -2079,15 +2861,18 @@ class GlimmithCoopNative : public CppUserModBase
             if (!ui || !current_cube()) return;
             if (auto* fn = ui->GetFunctionByNameInChain(STR("BP_Close"))) invoke(ui, fn, {});
         };
-        api.set_undo_floor = [](bool on) {
+        api.set_undo_floor = [this](bool on) {
             auto* grid = current_grid();
             game::g_undo_floor_grid = on ? grid : nullptr;
             game::g_undo_floor_depth = on ? game::history_depth(grid) : 0;
+            game::g_undo_via_host = on && m_session && !m_session->is_host();
         };
         api.now_ms = [] { return GetTickCount64(); };
         api.local_busy = [this] { return m_recorder.active(); };
         api.log = [](const std::string& m) { Output::send<LogLevel::Verbose>(STR("[GCoopN] session: {}\n"), widen(m)); };
         api.notice = [this](const std::string& m) { post_notice(m); };
+        api.host_view = [this](const std::string& p) { on_host_view(p); };
+        api.host_walls = [this](const std::string& p) { on_host_walls(p); };
         api.ended = [this] {
             m_queue.post([this] {
                 m_session->leave();
@@ -2390,11 +3175,23 @@ class GlimmithCoopNative : public CppUserModBase
                          return std::string("{\"ok\":true}");
                      });
 
-        m_bridge.add("menu", "inject | show | hide | click <host|invite|leave|update|check> | list -> pause-menu co-op buttons (tests)", [this](const Args& a) {
+        m_bridge.add("menu", "inject | show | hide | click <progress|host|invite|follow|leave|update|check> | progress | list -> pause-menu co-op buttons (tests)", [this](const Args& a) {
             if (a.empty()) return gcoop::json_error("usage: menu inject|show|hide|click <host|invite|leave>|list");
             auto* escape = UObjectGlobals::FindFirstOf(STR("WBP_EscapeMenu_C"));
             if (!escape) return gcoop::json_error("no escape menu yet");
             menu_alive();
+            if (a[0] == "progress")
+            {
+                refresh_progress(true);
+                std::vector<std::string> out;
+                for (const auto& row : m_progress_rows)
+                {
+                    std::string l = narrow(row.name);
+                    for (int n : row.solved) l += "|" + std::to_string(n);
+                    out.push_back(l + "|" + std::to_string(row.total));
+                }
+                return "{\"ok\":true,\"open\":" + std::string(m_progress_open ? "true" : "false") + ",\"rows\":" + json_lines(out) + "}";
+            }
             if (a[0] == "inject") inject_menu_buttons(escape);
             else if (a[0] == "show")
             {
@@ -2417,7 +3214,7 @@ class GlimmithCoopNative : public CppUserModBase
             }
             else if (a[0] == "click" && a.size() > 1)
             {
-                const MenuAction want = a[1] == "host" ? MenuAction::Host : a[1] == "invite" ? MenuAction::Invite : a[1] == "update" ? MenuAction::Update : MenuAction::Leave;
+                const MenuAction want = a[1] == "host" ? MenuAction::Host : a[1] == "invite" ? MenuAction::Invite : a[1] == "update" ? MenuAction::Update : a[1] == "follow" ? MenuAction::Follow : a[1] == "progress" ? MenuAction::Progress : MenuAction::Leave;
                 for (const auto& b : m_menu_buttons)
                     if (b.action == want)
                         if (auto* fn = b.widget->GetFunctionByNameInChain(
@@ -2430,7 +3227,7 @@ class GlimmithCoopNative : public CppUserModBase
                 auto* fn = b.holder->GetFunctionByNameInChain(STR("GetVisibility"));
                 std::string vis = fn ? invoke(b.holder, fn, {}) : "?";
                 const auto p = vis.find("\"ReturnValue\":");
-                const char* nm = b.action == MenuAction::Host ? "host" : b.action == MenuAction::Invite ? "invite" : b.action == MenuAction::Update ? "update" : "leave";
+                const char* nm = b.action == MenuAction::Host ? "host" : b.action == MenuAction::Invite ? "invite" : b.action == MenuAction::Update ? "update" : b.action == MenuAction::Follow ? "follow" : b.action == MenuAction::Progress ? "progress" : "leave";
                 lines.push_back(std::string(nm) + " visibility=" + (p != std::string::npos ? vis.substr(p + 14, 1) : "?") +
                                 (b.action == MenuAction::Update ? " text=" + narrow(m_update_label) : std::string()));
             }
@@ -2573,11 +3370,41 @@ class GlimmithCoopNative : public CppUserModBase
                          return std::string("{\"ok\":true}");
                      });
 
-        m_bridge.add("palette", "-> the colour wheel's colours (UI CustomPalette)", [this](const Args&) {
+        m_bridge.add("view", "[set <x> <y> <z> <yaw> <zoom> | follow <on|off> | walk <ms> [west] | cost] -> map camera, following and opened walls", [this](const Args& a) {
+            if (a.size() == 6 && a[0] == "set")
+                write_view({std::stof(a[1]), std::stof(a[2]), std::stof(a[3]), std::stof(a[4]), std::stof(a[5])});
+            else if (a.size() == 2 && a[0] == "follow") set_follow_view(a[1] == "on");
+            else if (a.size() >= 2 && a[0] == "walk") // like holding a movement key
+            {
+                m_walk_until = GetTickCount64() + std::stoul(a[1]);
+                m_walk_x = a.size() > 2 && a[2] == "west" ? -1.0f : 1.0f;
+            }
+            else if (a.size() == 1 && a[0] == "cost")
+            {
+                char c[160];
+                snprintf(c, sizeof(c), "{\"ok\":true,\"ticks\":%llu,\"avg_us\":%.1f,\"max_us\":%.1f,\"drift\":%.3f}", static_cast<unsigned long long>(m_view_ticks),
+                         m_view_ticks ? m_view_us / static_cast<double>(m_view_ticks) : 0.0, m_view_us_max, m_drift);
+                m_view_us = m_view_us_max = 0;
+                m_view_ticks = 0;
+                m_drift = 0;
+                return std::string(c);
+            }
+            MapView v;
+            const bool ok = read_view(v);
+            std::string walls;
+            for (const auto& w : m_opened_walls) walls += (walls.empty() ? "" : ",") + w.name;
+            char buf[200];
+            snprintf(buf, sizeof(buf), "{\"ok\":true,\"on_map\":%s,\"map\":\"%s\",\"view\":[%.0f,%.0f,%.0f,%.1f,%.0f],\"follow\":%s,\"home\":%s,\"opened\":\"",
+                     ok ? "true" : "false", m_view_map.c_str(), v.x, v.y, v.z, v.yaw, v.zoom, m_follow_view ? "true" : "false",
+                     m_has_home ? "true" : "false");
+            return buf + walls + "\"}";
+        });
+
+        m_bridge.add("palette", "-> the colour wheel's colours in the set's own order (UI CustomPalette)", [this](const Args&) {
             auto* ui = puzzle_ui();
             if (!ui) return gcoop::json_error("no puzzle UI");
             std::string s;
-            for (int32_t c : read_int_set(reinterpret_cast<uint8_t*>(ui) + kUiCustomPalette)) s += (s.empty() ? "" : ",") + std::to_string(c);
+            for (int32_t c : read_int_set(reinterpret_cast<uint8_t*>(ui) + kUiCustomPalette, false)) s += (s.empty() ? "" : ",") + std::to_string(c);
             return "{\"ok\":true,\"palette\":\"" + s + "\"}";
         });
 

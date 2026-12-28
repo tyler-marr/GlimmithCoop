@@ -3,7 +3,7 @@
 # Usage: gameshot.ps1 <out.png> [-UI:$false]
 param([Parameter(Mandatory)] [string]$Out, [bool]$UI = $true)
 $g = Join-Path $PSScriptRoot "gcoop.ps1"
-$dir = Join-Path $env:LOCALAPPDATA "Geri\Saved\Screenshots"
+$dir = if ($env:GCOOP_TEST) { "C:\Users\$env:USERNAME\Projects\GlimmithSandbox\user-$env:GCOOP_TEST\Saved\Screenshots" } else { Join-Path $env:LOCALAPPDATA "Geri\Saved\Screenshots" }
 $before = Get-Date
 $cmd = if ($UI) { "shot showui" } else { "shot" }
 & $g console $cmd -Raw | Out-Null

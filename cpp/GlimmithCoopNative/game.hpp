@@ -292,6 +292,10 @@ namespace game
     // relative to the shared history, so a blocked undo is blocked everywhere.
     inline void* g_undo_floor_grid = nullptr;
     inline int32_t g_undo_floor_depth = 0;
+    // On a client: the local player's undo and redo are only sent; they happen when the host's
+    // order comes back. What "the latest move" is, is the host's to say, and its history can go
+    // further back than ours (after a late join or a fresh copy of its board).
+    inline bool g_undo_via_host = false;
 
     // The puzzle editor's changes (cells, clues, connections) aren't co-op moves.
     inline bool editing(const void* grid_widget)
@@ -308,6 +312,11 @@ namespace game
     inline bool capturing_local()
     {
         return g_recorder && !g_applying_remote && (g_override_widget == nullptr || g_simulate_local);
+    }
+
+    inline bool undo_is_hosts(const void* grid)
+    {
+        return g_undo_via_host && grid && grid == g_undo_floor_grid && capturing_local() && !editing_grid(grid);
     }
 
     // Length of the grid's shared undo history (board moves and drawing strokes).
@@ -382,8 +391,11 @@ namespace game
 
     inline void __fastcall undo_detour(void* grid)
     {
-        if (grid && grid == g_undo_floor_grid && history_depth(grid) <= g_undo_floor_depth) return; // at the floor
-        reinterpret_cast<void(__fastcall*)(void*)>(g_undo_original)(grid);
+        if (!undo_is_hosts(grid))
+        {
+            if (grid && grid == g_undo_floor_grid && history_depth(grid) <= g_undo_floor_depth) return; // at the floor
+            reinterpret_cast<void(__fastcall*)(void*)>(g_undo_original)(grid);
+        }
         if (capturing_local() && !editing_grid(grid))
         {
             actions::Action a;
@@ -395,7 +407,7 @@ namespace game
 
     inline void __fastcall redo_detour(void* grid)
     {
-        reinterpret_cast<void(__fastcall*)(void*)>(g_redo_original)(grid);
+        if (!undo_is_hosts(grid)) reinterpret_cast<void(__fastcall*)(void*)>(g_redo_original)(grid);
         if (capturing_local() && !editing_grid(grid))
         {
             actions::Action a;

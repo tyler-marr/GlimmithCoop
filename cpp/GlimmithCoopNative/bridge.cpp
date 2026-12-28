@@ -74,6 +74,21 @@ namespace gcoop
         m_commands[name] = Entry{help, std::move(handler)};
     }
 
+    std::string test_copy_name()
+    {
+        char buf[32]{};
+        const DWORD n = GetEnvironmentVariableA("GCOOP_TEST", buf, sizeof(buf));
+        return n > 0 && n < sizeof(buf) ? std::string(buf, n) : std::string();
+    }
+
+    static std::wstring pipe_name()
+    {
+        const std::string copy = test_copy_name();
+        std::wstring s = L"\\\\.\\pipe\\GlimmithCoopTest";
+        if (!copy.empty()) s += L"-" + std::wstring(copy.begin(), copy.end());
+        return s;
+    }
+
     void TestBridge::start()
     {
         if (m_running.exchange(true)) return;
@@ -84,7 +99,7 @@ namespace gcoop
     {
         if (!m_running.exchange(false)) return;
         // Unblock ConnectNamedPipe by connecting once ourselves.
-        HANDLE h = CreateFileW(L"\\\\.\\pipe\\GlimmithCoopTest", GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        HANDLE h = CreateFileW(pipe_name().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
         if (m_thread.joinable()) m_thread.join();
     }
@@ -93,7 +108,7 @@ namespace gcoop
     {
         while (m_running)
         {
-            HANDLE pipe = CreateNamedPipeW(L"\\\\.\\pipe\\GlimmithCoopTest", PIPE_ACCESS_DUPLEX,
+            HANDLE pipe = CreateNamedPipeW(pipe_name().c_str(), PIPE_ACCESS_DUPLEX,
                                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 64 * 1024, 64 * 1024, 0, nullptr);
             if (pipe == INVALID_HANDLE_VALUE)
             {

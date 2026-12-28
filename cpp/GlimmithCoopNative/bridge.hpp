@@ -29,6 +29,10 @@ namespace gcoop
 
     using CommandHandler = std::function<std::string(const std::vector<std::string>& args)>;
 
+    // Set (GCOOP_TEST=<name>) in a separate test copy of the game started by tools\sandbox.ps1: its
+    // bridge gets its own pipe and the mod stays off Steam. Empty in normal play.
+    std::string test_copy_name();
+
     class TestBridge
     {
       public:

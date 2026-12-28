@@ -22,7 +22,10 @@ To uninstall, run the Setup exe with `/Uninstall`, or delete `dwmapi.dll` and th
 - **Join:** accept the host's Steam invite. If the game is closed, Steam starts it and it joins on its own.
 - When the host opens a puzzle, everyone is taken into it with the host's board. Borders, merges, paint, notes, erasing, undo, redo, restart and clear notes stay in step for everyone. Undo is shared: it removes the latest action by anyone.
 - You see everyone's cursor with their name, on the puzzle and on the map. While someone drags, a live trail follows their stroke.
+- On the map you start where the host is, both when you join and after a puzzle, and can then move freely. **Esc → Follow host's view** keeps your view with the host's until you move it yourself.
+- Regions the host has opened are open for you too while you're connected. When you leave, they close again, and if you were in one your view goes back to where it was before you joined.
 - On the map, small squares in each player's colour sit above the puzzles they've solved. Inside a puzzle, a "Solved by" line names them.
+- **Esc → Puzzle progress** shows how many puzzles each player has solved in every area. It works on your own too.
 - If the host opens a puzzle you haven't unlocked yet, you're taken in anyway. Afterwards it's locked again on your save, unless you solved it together.
 - Middle-click outlines, flood fills and auto colours come out the same for everyone, and everyone shares the host's colour wheel. Changing the wheel changes it for everyone.
 - To update, open the game's **Settings** and press **Check for updates**. If there is a new version, press the button again (**Update to …**), then **Quit to update**, and start the game again. The mod never checks by itself. Only the first install needs the Setup exe.
