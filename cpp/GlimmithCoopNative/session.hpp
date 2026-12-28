@@ -62,7 +62,7 @@ namespace session
     // Protocol 3 (0.9): mod versions in HELLO/WELCOME, "BYE version" refusal. Builds 0.8 and
     // older speak protocol 2 and answer a mismatch with "BYE protocol mismatch (host 2)".
     constexpr int kProtocol = 4; // 4: OUTLINE and FILL actions
-    constexpr const char* kModVersion = "0.9.9";
+    constexpr const char* kModVersion = "0.9.10";
 
     // What the session needs from the game. All calls happen on the game thread.
     struct GameApi
@@ -113,6 +113,11 @@ namespace session
         void on_local_exit();
 
         std::string status_json() const;
+
+        // For the join status shown to a guest.
+        bool welcomed() const { return m_my_id >= 0; }
+        bool on_other_map() const { return m_wait_map && !m_wait_loading; } // the host's puzzle isn't on our map
+        uint64_t opening_ms() const { return m_follow == Follow::Opening ? m_game.now_ms() - m_opening_since : 0; }
 
         // ---- cursors ----
         // Cursors arrive about every 50 ms (less when still). They are drawn kCursorDelayMs in the
@@ -232,12 +237,12 @@ namespace session
         Follow m_follow{Follow::Idle};
         std::string m_target_puzzle;
         bool m_wait_map{false};                // the host's puzzle wasn't on our map: follow once it is
+        bool m_wait_loading{false};            // ...or our map is still loading
         int m_map_seen{0};
         // Reopening a puzzle while the game still animates it opening or closing crashes the game,
         // so a client leaves kSettleMs between the two.
         uint64_t m_last_transition{0};
         bool m_close_wanted{false};            // the host left: close our puzzle once settled
-        std::string m_wait_notice_for;         // puzzle the player was already told about
         uint64_t m_last_map_check{0};
         std::string m_target_snapshot;
         int m_target_seq{0};

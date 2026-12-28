@@ -510,7 +510,23 @@ First two-player Steam session on 0.9 showed 289 desyncs on 0791. Causes found a
   messages; players on the other campaign show 0. Total counts each puzzle once.
 - Drawn on an own widget above the menu, only while open. A thick line's ends stick out by half its
   thickness, so filled boxes are stacks of thin lines.
+- (0.9.10) Line positions are in UI units but thickness is in pixels, so 0.9.9 showed
+  stripes above 1080p. Thickness is now multiplied by the geometry's Scale and the strips overlap.
+  Check drawing at several sizes in a copy: `console "r.SetRes 2560x1440w"` (-ResX is ignored).
 - tools/progresstest.js <copy>: every count against the game's GetSolvedPuzzleCount.
+
+## Joining (0.9.10)
+- Status line (join_status in dllmain.cpp): one bar above the notices, worked out every tick from the
+  lobby and session state, shown until it no longer applies. Steam failures are notices too now.
+- Join buttons (two at most): ISteamFriends GetFriendGamePlayed gives the lobby of friends in this game;
+  asked every 2 s with the Esc menu open, else every 10 s. A new lobby gives one notice.
+  NOT tested against real Steam yet: bridge `net friends` lists what Steam reports.
+- Steam hands a lobby to a guest when the host crashes: the guest's transport now reports that as a
+  disconnect, and joining a lobby whose host just left fails with a message. Also untested on Steam.
+- The overlay widget is above the Esc menu (z 900), whose haze hid the messages.
+- `net steam-probe` (test copies): what real Steam answers, read-only (no lobby, no callbacks).
+- t19, t20 and t21 run in a copy too ($env:GCOOP_TEST = "a", copy stopped), beside a normal game.
+- tools/jointest.js menu|other|button (copies; `net friend-dev <name> <port>` makes up friends).
 
 ## Test copies beside a normal game
 - tools/sandbox.ps1 a|b: copies in ..\\GlimmithSandbox (game, game-b), own saves with -UserDir, no

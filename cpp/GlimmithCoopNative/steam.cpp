@@ -51,6 +51,14 @@ namespace steam
             uint64_t m_steamIDLobby;
             uint64_t m_steamIDFriend;
         };
+        struct FriendGameInfo_t
+        {
+            uint64_t m_gameID; // the low 24 bits are the app id
+            uint32_t m_unGameIP;
+            uint16_t m_usGamePort;
+            uint16_t m_usQueryPort;
+            uint64_t m_steamIDLobby;
+        };
 #pragma pack(pop)
         constexpr int kLobbyCreated = 513;
         constexpr int kLobbyEnter = 504;
@@ -62,6 +70,7 @@ namespace steam
         constexpr int kSendReliable = 8;
         constexpr int kSendAutoRestartBrokenSession = 32;
         constexpr int kIdentityTypeSteamID = 16;
+        constexpr int kFriendFlagImmediate = 4;
 
         struct Api
         {
@@ -70,6 +79,7 @@ namespace steam
             void* friends{};
             void* user{};
             void* messages{};
+            void* utils{};
 
             void (*RunCallbacks)();
             void (*RegisterCallback)(CCallbackBase*, int);
@@ -89,6 +99,12 @@ namespace steam
             const char* (*GetPersonaName)(void*);
             const char* (*GetFriendPersonaName)(void*, uint64_t);
             uint64_t (*GetSteamID)(void*);
+            // Optional: without these there is only no Join button.
+            int (*GetFriendCount)(void*, int);
+            uint64_t (*GetFriendByIndex)(void*, int, int);
+            bool (*GetFriendGamePlayed)(void*, uint64_t, FriendGameInfo_t*);
+            bool (*IsOverlayEnabled)(void*);
+            uint32_t (*GetAppID)(void*);
 
             int (*SendMessageToUser)(void*, const void* identity, const void* data, uint32_t size, int flags, int channel);
             int (*ReceiveMessagesOnChannel)(void*, int channel, void** out, int max);
@@ -240,6 +256,15 @@ namespace steam
             error = "Steam interfaces unavailable (Steam not initialised?)";
             return false;
         }
+        std::string optional;
+        void* (*ut)() = nullptr;
+        bool extra = get(ut, "SteamAPI_SteamUtils_v010", optional);
+        extra &= get(g_api.GetFriendCount, "SteamAPI_ISteamFriends_GetFriendCount", optional);
+        extra &= get(g_api.GetFriendByIndex, "SteamAPI_ISteamFriends_GetFriendByIndex", optional);
+        extra &= get(g_api.GetFriendGamePlayed, "SteamAPI_ISteamFriends_GetFriendGamePlayed", optional);
+        extra &= get(g_api.IsOverlayEnabled, "SteamAPI_ISteamUtils_IsOverlayEnabled", optional);
+        extra &= get(g_api.GetAppID, "SteamAPI_ISteamUtils_GetAppID", optional);
+        g_api.utils = extra ? ut() : nullptr;
         g_loaded = true;
         return true;
     }
@@ -265,7 +290,62 @@ namespace steam
         if (g_loaded) g_api.RunCallbacks();
     }
 
+    bool overlay_on() { return !g_loaded || !g_api.utils || g_api.IsOverlayEnabled(g_api.utils); }
+
+    std::vector<FriendLobby> friend_lobbies()
+    {
+        std::vector<FriendLobby> out;
+        if (!g_loaded || !g_api.utils) return out;
+        const uint32_t app = g_api.GetAppID(g_api.utils);
+        const int n = g_api.GetFriendCount(g_api.friends, kFriendFlagImmediate);
+        for (int i = 0; i < n; ++i)
+        {
+            const uint64_t sid = g_api.GetFriendByIndex(g_api.friends, i, kFriendFlagImmediate);
+            FriendGameInfo_t info{};
+            if (!sid || !g_api.GetFriendGamePlayed(g_api.friends, sid, &info)) continue;
+            if ((info.m_gameID & 0xFFFFFF) != app || !info.m_steamIDLobby) continue;
+            bool known = false;
+            for (const auto& l : out) known = known || l.lobby == info.m_steamIDLobby;
+            if (!known) out.push_back({info.m_steamIDLobby, name_of(sid)});
+        }
+        return out;
+    }
+
+    std::string friends_summary()
+    {
+        if (!g_loaded || !g_api.utils) return "not available";
+        const uint32_t app = g_api.GetAppID(g_api.utils);
+        const int n = g_api.GetFriendCount(g_api.friends, kFriendFlagImmediate);
+        int playing = 0, here = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            FriendGameInfo_t info{};
+            if (!g_api.GetFriendGamePlayed(g_api.friends, g_api.GetFriendByIndex(g_api.friends, i, kFriendFlagImmediate), &info)) continue;
+            ++playing;
+            if ((info.m_gameID & 0xFFFFFF) == app) ++here;
+        }
+        return "app " + std::to_string(app) + ", " + std::to_string(n) + " friends, " + std::to_string(playing) + " in a game, " +
+               std::to_string(here) + " in this one, overlay " + (overlay_on() ? "on" : "off");
+    }
+
     // ---------------- Lobby ----------------
+    // What to tell the player about an EChatRoomEnterResponse.
+    static std::string why_not_entered(uint32_t response, bool io_failure)
+    {
+        if (io_failure) return "Steam didn't answer. Check your connection and try again.";
+        switch (response)
+        {
+        case 2: return "that session has ended. Ask the host for a new invite.";
+        case 3: return "Steam doesn't allow it. Ask the host for an invite.";
+        case 4: return "the session is full.";
+        case 7: return "Steam limits this account (it may need a purchase first).";
+        case 10:
+        case 11: return "one of the players there has blocked the other on Steam.";
+        case 15: return "too many tries. Wait a minute and try again.";
+        default: return "Steam refused (error " + std::to_string(response) + "). Ask the host for a new invite.";
+        }
+    }
+
     struct Lobby::Impl
     {
         CallResult<LobbyCreated_t, kLobbyCreated> created;
@@ -332,10 +412,15 @@ namespace steam
 
     void Lobby::handle_created(int result, uint64_t lobby, bool io_failure)
     {
+        if (m_state != "creating") // given up meanwhile
+        {
+            if (!io_failure && result == kResultOK && lobby) g_api.LeaveLobby(g_api.matchmaking, lobby);
+            return;
+        }
         if (io_failure || result != kResultOK || !lobby)
         {
             m_state = "idle";
-            if (m_on_fail) m_on_fail("lobby creation failed (EResult " + std::to_string(result) + (io_failure ? ", IO failure" : "") + ")");
+            if (m_on_fail) m_on_fail("Couldn't start co-op: Steam isn't answering. Check your connection and try again.", "lobby creation failed (EResult " + std::to_string(result) + (io_failure ? ", IO failure" : "") + ")");
             return;
         }
         m_lobby = lobby;
@@ -347,16 +432,27 @@ namespace steam
 
     void Lobby::handle_entered(uint64_t lobby, uint32_t response, bool io_failure)
     {
-        if (io_failure || response != kEnterSuccess)
+        const bool entered = !io_failure && response == kEnterSuccess;
+        if (m_state != "joining") // given up meanwhile
+        {
+            if (entered) g_api.LeaveLobby(g_api.matchmaking, lobby);
+            return;
+        }
+        if (!entered)
         {
             m_state = "idle";
-            if (m_on_fail) m_on_fail("could not enter lobby (response " + std::to_string(response) + (io_failure ? ", IO failure" : "") + ")");
+            if (m_on_fail) m_on_fail("Couldn't join: " + why_not_entered(response, io_failure), "could not enter lobby (response " + std::to_string(response) + (io_failure ? ", IO failure" : "") + ")");
             return;
         }
         m_lobby = lobby;
-        const bool is_owner = owner() == my_id();
-        m_state = is_owner ? "owner" : "member";
-        if (m_on_ready) m_on_ready(lobby, is_owner);
+        if (owner() == my_id()) // the host left just before, and Steam passed the lobby on to us
+        {
+            leave();
+            if (m_on_fail) m_on_fail("Couldn't join: that session has just ended.", "the lobby has no host any more");
+            return;
+        }
+        m_state = "member";
+        if (m_on_ready) m_on_ready(lobby, false);
     }
 
     void Lobby::handle_join_requested(uint64_t lobby, uint64_t friend_id)
@@ -370,7 +466,7 @@ namespace steam
         class LobbyTransport : public net::Transport
         {
           public:
-            LobbyTransport(Lobby& lobby, bool host) : m_lobby(lobby), m_host(host) {}
+            LobbyTransport(Lobby& lobby, bool host) : m_lobby(lobby), m_host(host), m_owner(lobby.owner()) {}
             ~LobbyTransport() override { close(); }
 
             bool is_host() const override { return m_host; }
@@ -403,6 +499,12 @@ namespace steam
                     if (m_announced) out.push_back({net::Event::Kind::Disconnected, 0, {}});
                     m_closed = true;
                     return;
+                }
+                // A host that crashed or lost its connection: Steam passes the lobby on.
+                if (const uint64_t o = m_lobby.owner(); !m_host && o && m_owner && o != m_owner)
+                {
+                    out.push_back({net::Event::Kind::Disconnected, 0, {}});
+                    return; // the session leaves, which closes this
                 }
 
                 if (m_host)
@@ -516,6 +618,7 @@ namespace steam
           private:
             Lobby& m_lobby;
             bool m_host;
+            uint64_t m_owner; // the host, when we joined
             bool m_announced{false};
             bool m_closed{false};
             std::map<uint64_t, int> m_id_of;

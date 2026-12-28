@@ -4,7 +4,7 @@ $tools = Split-Path $PSScriptRoot
 $g = "$tools\gcoop.ps1"
 function Bridge([string[]]$cmd) { (& $g @cmd -Raw) | ConvertFrom-Json }
 function WaitFor([scriptblock]$c, [int]$sec) { $n = 0; while ($n -lt $sec * 2) { try { if (& $c) { return $true } } catch {}; Start-Sleep -Milliseconds 500; $n++ }; $false }
-& "$tools\run-game.ps1" -NoLoad
+if ($env:GCOOP_TEST) { & "$tools\sandbox.ps1" $env:GCOOP_TEST } else { & "$tools\run-game.ps1" -NoLoad }
 if (-not (WaitFor { (Bridge @("find", "MainMenu")).count -gt 0 } 60)) { throw "no main menu" }
 $script = "$env:TEMP\t19-run.txt"
 (Get-Content "$PSScriptRoot\t19-menu-join.txt") -replace "SNAPSHOT", (Get-Content "$PSScriptRoot\t10-0503.snap" -Raw).Trim() | Set-Content $script

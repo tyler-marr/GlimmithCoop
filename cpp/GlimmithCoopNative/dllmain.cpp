@@ -470,8 +470,8 @@ class GlimmithCoopNative : public CppUserModBase
     std::map<std::string, std::vector<std::vector<uint8_t>>> m_snaps; // grid-snap test command
     uint8_t m_hold_left{1};                                           // hold test command
 
-    // Co-op buttons added to the pause menu (WBP_EscapeMenu): Host / Invite / Leave.
-    enum class MenuAction { Progress, Host, Invite, Follow, Leave, Update };
+    // Co-op buttons added to the pause menu (WBP_EscapeMenu): Join <friend> / Host / Invite / Leave.
+    enum class MenuAction { Progress, Join, Join2, Host, Invite, Follow, Leave, Update };
     struct MenuButton
     {
         UObject* widget;  // the WBP_MenuButton
@@ -514,7 +514,17 @@ class GlimmithCoopNative : public CppUserModBase
         return ok;
     }
     bool m_invite_after_host{false};
-    int m_menu_state{0}; // 0 none, 1 client, 2 host (last state the buttons were set for)
+
+    // ---- joining ----
+    std::vector<steam::FriendLobby> m_friend_lobbies; // friends in co-op we could join now
+    std::vector<steam::FriendLobby> m_test_lobbies;   // made up by "net friend-dev" (lobby = local port)
+    std::set<uint64_t> m_told_lobbies;                // lobbies the player knows about
+    uint64_t m_friends_at{0};
+    std::string m_joining_name;                       // who we're joining ("" not known)
+    std::string m_other_map;                          // the loaded map when it isn't a campaign map (the main menu)
+    std::wstring m_join_status;                       // stays on screen until it no longer applies
+    bool m_told_to_load{false};                       // the status asked for a save or campaign to be loaded
+    int m_menu_state{0}; // 0 none, 1 client, 2 host, 3 Steam is working on it (last state the buttons were set for)
 
     // ---- other players' cursors, drawn on the HUD ----
     FName m_fn_draw_hud{};
@@ -910,7 +920,7 @@ class GlimmithCoopNative : public CppUserModBase
         const uint64_t now = GetTickCount64();
         if (now - m_map_overlay_tried < 250) return;
         m_map_overlay_tried = now;
-        auto* w = create_overlay(pc, 50);
+        auto* w = create_overlay(pc, 900); // above the Esc menu, whose haze would hide the messages
         if (!w)
         {
             if (!m_map_overlay_failed) Output::send<LogLevel::Warning>(STR("[GCoopN] map overlay: not ready yet, will retry\n"));
@@ -1013,29 +1023,37 @@ class GlimmithCoopNative : public CppUserModBase
         }
     }
 
+    // Pixels per UI unit (the geometry's Scale, after its size): about window height / 1080.
+    static float paint_scale(const uint8_t* ctx)
+    {
+        const auto* geo = *reinterpret_cast<const float* const*>(ctx);
+        return geo && geo[2] > 0.1f && geo[2] < 10 ? geo[2] : 1.0f;
+    }
+
     // Dark bars with text, centred at the top.
     void paint_notices(uint8_t* ctx, size_t ctx_size)
     {
         const uint64_t now = GetTickCount64();
         while (!m_notices.empty() && m_notices.front().until < now) m_notices.pop_front();
-        if (m_notices.empty()) return;
+        if (m_notices.empty() && m_join_status.empty()) return;
         float size[2];
         paint_size(ctx, size);
         const int32_t font = m_font_size;
         const float line_h = font * 1.9f;
         float y = size[1] * 0.06f;
-        for (const auto& n : m_notices)
-        {
-            const float w = static_cast<float>(n.text.size()) * font * 0.55f + font * 2.0f;
+        const auto bar = [&](const std::wstring& text) {
+            const float w = static_cast<float>(text.size()) * font * 0.55f + font * 2.0f;
             const float x0 = (size[0] - w) / 2, x1 = x0 + w, yc = y + line_h / 2;
-            // thickness renders at about half the value given
-            m_wpainter.line(ctx, ctx_size, x0, yc, x1, yc, {0.04f, 0.04f, 0.07f, 0.78f}, line_h * 2.0f);
-            const auto& label = game_text(n.text);
+            // Thickness is in pixels and renders at about 0.7 of the value given.
+            m_wpainter.line(ctx, ctx_size, x0, yc, x1, yc, {0.04f, 0.04f, 0.07f, 0.78f}, line_h * 1.45f * paint_scale(ctx));
+            const auto& label = game_text(text);
             const float ty = yc - font * 0.72f;
             m_wpainter.text_font(ctx, ctx_size, label, x0 + font + 2, ty + 2, label_font(), font, {0, 0, 0, 0.9f});
             m_wpainter.text_font(ctx, ctx_size, label, x0 + font, ty, label_font(), font, {0.96f, 0.93f, 0.84f, 1});
             y += line_h + 8;
-        }
+        };
+        if (!m_join_status.empty()) bar(m_join_status);
+        for (const auto& n : m_notices) bar(n.text);
     }
 
     // ---------------- completion badges ----------------
@@ -1324,7 +1342,7 @@ class GlimmithCoopNative : public CppUserModBase
 
     void cursor_tick(uint64_t now)
     {
-        if (!m_notices.empty()) ensure_map_overlay();
+        if (!m_notices.empty() || !m_join_status.empty()) ensure_map_overlay();
         if (!m_session || !m_session->active()) return;
         ensure_paint_hook();
         ensure_map_overlay();
@@ -1426,7 +1444,7 @@ class GlimmithCoopNative : public CppUserModBase
                 for (const auto& w : who) chars += w.second.size() + 2;
                 const float bar_h = font * 1.7f, x0 = ox - font * 0.6f;
                 const float x1 = ox + static_cast<float>(chars) * font * 0.55f + font * 0.4f, yc = y + font * 0.72f;
-                m_wpainter.line(ctx, ctx_size, x0, yc, x1, yc, {0.04f, 0.04f, 0.07f, 0.78f}, bar_h * 2.0f);
+                m_wpainter.line(ctx, ctx_size, x0, yc, x1, yc, {0.04f, 0.04f, 0.07f, 0.78f}, bar_h * 1.45f * paint_scale(ctx));
                 float x = ox;
                 auto put = [&](const std::wstring& s, hud::Color c) {
                     const auto& t = game_text(s);
@@ -1595,7 +1613,7 @@ class GlimmithCoopNative : public CppUserModBase
         const bool wrap = tmpl_scale && tmpl_size && tmpl_scale->GetClassPrivate()->GetName() == STR("ScaleBox") &&
                           tmpl_size->GetClassPrivate()->GetName() == STR("SizeBox");
         const std::pair<MenuAction, const wchar_t*> specs[] = {
-            {MenuAction::Progress, L"Puzzle progress"}, {MenuAction::Host, L"Host co-op"}, {MenuAction::Invite, L"Invite friends"},
+            {MenuAction::Progress, L"Puzzle progress"}, {MenuAction::Join, L"Join"}, {MenuAction::Join2, L"Join"}, {MenuAction::Host, L"Host co-op"}, {MenuAction::Invite, L"Invite friends"},
             {MenuAction::Follow, L"Follow host's view"}, {MenuAction::Leave, L"Leave co-op"},
             {MenuAction::Update, L"Update GlimmithCoop"}};
         for (const auto& [action, label] : specs)
@@ -1636,13 +1654,14 @@ class GlimmithCoopNative : public CppUserModBase
         update_menu_buttons();
     }
 
-    // Shows the buttons that make sense right now: Host when not in co-op; Invite for the host;
+    // Shows the buttons that make sense right now: Join and Host when not in co-op; Invite for the host;
     // Leave whenever in a session. Also relabels Leave for the host.
     void update_menu_buttons()
     {
         const bool active = m_session && m_session->active();
         const bool host = active && m_session->is_host();
         const bool steam = m_steam_ok && m_lobby;
+        const bool busy = lobby_busy();
         if (!menu_alive()) return;
         for (const auto& b : m_menu_buttons)
         {
@@ -1653,7 +1672,18 @@ class GlimmithCoopNative : public CppUserModBase
                 show = true;
                 set_text_block(ptr_prop(b.widget, STR("ButtonText")), m_progress_open ? L"Hide progress" : L"Puzzle progress", b.widget);
                 break;
-            case MenuAction::Host: show = steam && !active; break;
+            case MenuAction::Join:
+            case MenuAction::Join2:
+            {
+                const size_t i = b.action == MenuAction::Join ? 0 : 1;
+                show = !active && !busy && i < m_friend_lobbies.size();
+                if (!show) break;
+                std::wstring name = widen(m_friend_lobbies[i].name);
+                if (name.size() > 13) name = name.substr(0, 12) + L"\u2026";
+                set_text_block(ptr_prop(b.widget, STR("ButtonText")), L"Join " + name, b.widget);
+                break;
+            }
+            case MenuAction::Host: show = steam && !active && !busy; break;
             case MenuAction::Invite: show = steam && host && m_lobby->id() != 0; break;
             case MenuAction::Follow:
                 show = active && !host;
@@ -1722,11 +1752,16 @@ class GlimmithCoopNative : public CppUserModBase
             set_follow_view(!m_follow_view);
             return;
         }
+        if (action == MenuAction::Join || action == MenuAction::Join2)
+        {
+            const size_t i = action == MenuAction::Join ? 0 : 1;
+            if (i < m_friend_lobbies.size()) join_lobby(m_friend_lobbies[i].lobby, m_friend_lobbies[i].name);
+            return;
+        }
         if (!m_steam_ok || !m_lobby) return;
         switch (action)
         {
-        case MenuAction::Progress:
-        case MenuAction::Follow: break;
+        default: break;
         case MenuAction::Host:
             m_session->leave();
             m_invite_after_host = true;
@@ -1734,8 +1769,7 @@ class GlimmithCoopNative : public CppUserModBase
             net_note("menu: creating Steam lobby...");
             break;
         case MenuAction::Invite:
-            m_lobby->open_invite_dialog();
-            net_note("menu: opened Steam invite dialog");
+            invite_friends();
             break;
         case MenuAction::Leave:
             m_session->leave();
@@ -1755,11 +1789,11 @@ class GlimmithCoopNative : public CppUserModBase
             {
                 const uint64_t lobby = m_connect_lobby_at_start;
                 m_connect_lobby_at_start = 0;
-                net_note("joining lobby from launch invite: " + std::to_string(lobby));
-                m_lobby->join(lobby);
+                join_lobby(lobby, "");
             }
         }
         if (m_session && m_session->active()) m_session->tick(m_recorder.drain());
+        join_tick(now_ms);
         cursor_tick(now_ms);
         {
             LARGE_INTEGER t0, t1, hz;
@@ -1777,7 +1811,7 @@ class GlimmithCoopNative : public CppUserModBase
 
         // Keep the pause-menu buttons in step with the session (it can end on its own, e.g. the
         // host leaves): refresh whenever active/host state changes.
-        const int state = !m_session || !m_session->active() ? 0 : m_session->is_host() ? 2 : 1;
+        const int state = !m_session || !m_session->active() ? (lobby_busy() ? 3 : 0) : m_session->is_host() ? 2 : 1;
         if (state != m_menu_state)
         {
             m_menu_state = state;
@@ -1939,21 +1973,24 @@ class GlimmithCoopNative : public CppUserModBase
         const float w = name_w + col_w * cols + total_w + f * 2, h = line_h * lines;
         const float x0 = left + (room - w) / 2, y0 = (size[1] - h) / 2;
         const hud::Color paper{0.93f, 0.86f, 0.76f, 1}, ink{0.03f, 0.03f, 0.05f, 1}, faint{0.25f, 0.22f, 0.20f, 1};
-        // A filled box is a stack of thin lines: a line's ends stick out by half its thickness.
+        // Positions are in UI units but a line's thickness is in pixels, whatever the UI scale.
+        const float px = paint_scale(ctx);
+        // A filled box is a stack of thin lines, overlapping so no gap can show between them. A
+        // line's ends stick out by half its thickness.
         const auto box = [&](float x, float y, float bw, float bh, hud::Color c) {
-            const int n = (std::max)(1, static_cast<int>(std::ceil(bh / 8)));
-            const float t = bh / static_cast<float>(n);
-            for (int i = 0; i < n; ++i)
+            const float t = (std::min)(bh, 8.0f);
+            const int n = bh > t ? static_cast<int>(std::ceil((bh - t) / (t * 0.7f))) : 0;
+            for (int i = 0; i <= n; ++i)
             {
-                const float yc = y + t * (static_cast<float>(i) + 0.5f);
-                m_wpainter.line(ctx, ctx_size, x + t / 2, yc, x + bw - t / 2, yc, c, t);
+                const float yc = y + t / 2 + (n ? (bh - t) * static_cast<float>(i) / static_cast<float>(n) : 0.0f);
+                m_wpainter.line(ctx, ctx_size, x + t / 2, yc, x + bw - t / 2, yc, c, t * px);
             }
         };
         const auto write = [&](const std::wstring& t, float x, float y, hud::Color c) { m_wpainter.text_font(ctx, ctx_size, game_text(t), x, y + (line_h - f * 1.5f) / 2, label_font(), font, c); };
         const auto centred = [&](const std::wstring& t, float x, float y, hud::Color c) { write(t, x - static_cast<float>(t.size()) * f * 0.29f, y, c); };
         box(x0 - 3, y0 - 3, w + 6, h + 6, ink);
         box(x0, y0, w, h, paper);
-        for (float x : {x0 - 1.5f, x0 + w + 1.5f}) m_wpainter.line(ctx, ctx_size, x, y0 - 1.5f, x, y0 + h + 1.5f, ink, 2);
+        for (float x : {x0 - 1.5f, x0 + w + 1.5f}) m_wpainter.line(ctx, ctx_size, x, y0 - 1.5f, x, y0 + h + 1.5f, ink, 3 * px);
         const float nx = x0 + f, cx = nx + name_w + col_w / 2, tx = nx + name_w + col_w * cols + total_w / 2 - f * 0.5f;
         float y = y0 + line_h * 0.35f;
         write(L"Area", nx, y, faint);
@@ -2356,6 +2393,7 @@ class GlimmithCoopNative : public CppUserModBase
         {
             m_view_pc = pc;
             m_view_map.clear();
+            m_other_map.clear();
             m_opened_walls.clear(); // they went with the old map
             m_has_home = false;
             m_note_since = 0;
@@ -2372,6 +2410,7 @@ class GlimmithCoopNative : public CppUserModBase
                 m_view_map = name;
                 recover_home();
             }
+            m_other_map = name.find("Overworld") == std::string::npos ? name : "";
         }
         if (!m_view_map.empty()) note_tick(now);
         if (now < m_walk_until)
@@ -2634,8 +2673,8 @@ class GlimmithCoopNative : public CppUserModBase
                 if (m_invite_after_host)
                 {
                     m_invite_after_host = false;
-                    m_lobby->open_invite_dialog();
-                    net_note("opened Steam invite dialog after hosting");
+                    post_notice("You're hosting. Friends can also press Join in their own Esc menu.");
+                    invite_friends();
                 }
             }
             else
@@ -2645,16 +2684,110 @@ class GlimmithCoopNative : public CppUserModBase
             }
             update_menu_buttons();
         });
-        m_lobby->on_fail([this](const std::string& why) {
+        m_lobby->on_fail([this](const std::string& why, const std::string& detail) {
             m_invite_after_host = false;
-            net_note(why);
+            net_note(detail);
+            post_notice(why);
+            m_friends_at = 0;
             update_menu_buttons();
         });
         m_lobby->on_invite_accepted([this](uint64_t lobby, uint64_t friend_id) {
             net_note("accepted invite from " + steam::name_of(friend_id) + " to lobby " + std::to_string(lobby));
-            m_session->leave();
-            m_lobby->join(lobby);
+            join_lobby(lobby, steam::name_of(friend_id));
         });
+    }
+
+    bool lobby_busy() const { return m_lobby && (m_lobby->state() == "joining" || m_lobby->state() == "creating"); }
+
+    void join_lobby(uint64_t lobby, const std::string& name)
+    {
+        m_joining_name = name;
+        m_told_lobbies.insert(lobby);
+        m_session->leave();
+        net_note("joining lobby " + std::to_string(lobby) + (name.empty() ? "" : " (" + name + ")"));
+        if (!m_test_lobbies.empty())
+        {
+            std::string err;
+            auto t = net::tcp_join("127.0.0.1", static_cast<uint16_t>(lobby), err);
+            m_recorder.drain();
+            if (t) m_session->join(std::move(t));
+            else post_notice("Couldn't join: " + err);
+        }
+        else if (m_lobby) m_lobby->join(lobby);
+        update_menu_buttons();
+    }
+
+    void invite_friends()
+    {
+        if (!steam::overlay_on())
+        {
+            post_notice("The Steam overlay seems to be off, so the invite list may not open. Friends can press Join in their Esc menu instead.");
+            net_note("the Steam overlay is off");
+        }
+        m_lobby->open_invite_dialog();
+        net_note("opened Steam invite dialog");
+    }
+
+    // Looks for friends to join, and keeps the join status line up to date.
+    void join_tick(uint64_t now)
+    {
+        const bool active = m_session && m_session->active();
+        if (!active && !lobby_busy() && (m_steam_ok || !m_test_lobbies.empty()) && now - m_friends_at > (menu_open() ? 2000u : 10000u))
+        {
+            m_friends_at = now;
+            auto found = m_test_lobbies.empty() ? steam::friend_lobbies() : m_test_lobbies;
+            for (const auto& l : found)
+                if (m_told_lobbies.insert(l.lobby).second)
+                    post_notice(l.name + " is playing co-op. To join: Esc, Join " + l.name + (m_view_map.empty() ? " (once your save is loaded)." : "."));
+            if (found != m_friend_lobbies)
+            {
+                m_friend_lobbies = std::move(found);
+                update_menu_buttons();
+            }
+        }
+        std::wstring status = widen(join_status());
+        if (!active) m_told_to_load = false;
+        else if (m_told_to_load && status.empty() && !m_view_map.empty()) // the right map has loaded
+        {
+            m_told_to_load = false;
+            post_notice("You're in " + host_name() + "'s co-op now.");
+        }
+        if (status == m_join_status) return;
+        m_join_status = std::move(status);
+        if (!m_join_status.empty()) Output::send<LogLevel::Verbose>(STR("[GCoopN] join status: {}\n"), m_join_status);
+    }
+
+    std::string host_name() const
+    {
+        const auto it = m_session->players().find(0);
+        if (it != m_session->players().end()) return it->second;
+        return m_joining_name.empty() ? "the host" : m_joining_name;
+    }
+
+    // What a joining player is waiting for ("" nothing). Shown until it changes.
+    std::string join_status()
+    {
+        if (m_lobby && m_lobby->state() == "creating") return "Starting co-op...";
+        if (m_lobby && m_lobby->state() == "joining") return "Joining " + (m_joining_name.empty() ? std::string("your friend") : m_joining_name) + "...";
+        if (!m_session || !m_session->active() || m_session->is_host()) return {};
+        const std::string host = host_name();
+        if (!m_session->welcomed()) return "Connecting to " + host + "...";
+        const std::string host_map = m_host_view_at ? m_host_map : std::string();
+        const auto campaign = [](const std::string& map) { return map.rfind("DLC", 0) == 0 ? std::string("Lunar Lights") : std::string("the main campaign"); };
+        if (!m_other_map.empty())
+        {
+            m_told_to_load = true;
+            return "Connected to " + host + ". " + (host_map.empty() ? "Load" : host_map.rfind("DLC", 0) == 0 ? "Press Lunar Lights and load" : "Press Play and load") + " your save to join them.";
+        }
+        if (m_view_map.empty()) return {}; // loading
+        if (!host_map.empty() && host_map != m_view_map)
+        {
+            m_told_to_load = true;
+            return host + " is in " + campaign(host_map) + ". Load your save there (from the main menu) to join them.";
+        }
+        if (m_session->on_other_map()) return host + " is in the other campaign (main or Lunar Lights). Load your save there to join them.";
+        if (m_session->opening_ms() > 500) return "Loading " + host + "'s puzzle...";
+        return {};
     }
 
     // Steam launches the game with "+connect_lobby <id>" when an invite is accepted while the
@@ -3027,7 +3160,7 @@ class GlimmithCoopNative : public CppUserModBase
         });
 
         m_bridge.add("net",
-                     "host | invite | join <lobby> | leave | status  (Steam);  host-dev [port] | join-dev [port]  (local TCP for tests)",
+                     "host | invite | join <lobby> | leave | status  (Steam);  friends -> joinable friends and the join status;  friend-dev [<name> <port>...]  (test copies);  host-dev [port] | join-dev [port]  (local TCP for tests)",
                      [this](const Args& a) {
                          if (a.empty() || a[0] == "status") return net_status_json();
                          if (a[0] == "leave")
@@ -3054,11 +3187,34 @@ class GlimmithCoopNative : public CppUserModBase
                              else
                              {
                                  if (a.size() < 2) return gcoop::json_error("usage: net join <lobby id>");
-                                 m_session->leave();
-                                 m_lobby->join(std::stoull(a[1]));
-                                 net_note("joining lobby " + a[1] + "...");
+                                 join_lobby(std::stoull(a[1]), "");
                              }
                              return net_status_json();
+                         }
+                         if (a[0] == "friends")
+                         {
+                             std::vector<std::string> l;
+                             for (const auto& f : m_steam_ok ? steam::friend_lobbies() : m_test_lobbies) l.push_back(f.name + " " + std::to_string(f.lobby));
+                             return "{\"ok\":true,\"friends\":" + json_lines(l) + ",\"join_status\":" + gcoop::json_str(narrow(m_join_status)) + "}";
+                         }
+                         if (a[0] == "steam-probe") // reads only; the copy stays off Steam otherwise
+                         {
+                             if (gcoop::test_copy_name().empty()) return gcoop::json_error("only in a test copy");
+                             std::string e;
+                             if (!steam::load(e)) return gcoop::json_error(e);
+                             std::vector<std::string> l;
+                             for (const auto& f : steam::friend_lobbies()) l.push_back(f.name + " " + std::to_string(f.lobby));
+                             return "{\"ok\":true,\"summary\":" + gcoop::json_str(steam::friends_summary()) + ",\"lobbies\":" + json_lines(l) + "}";
+                         }
+                         if (a[0] == "friend-dev") // pretend these friends host on local ports
+                         {
+                             if (gcoop::test_copy_name().empty()) return gcoop::json_error("only in a test copy");
+                             m_test_lobbies.clear();
+                             for (size_t i = 1; i + 1 < a.size(); i += 2) m_test_lobbies.push_back({static_cast<uint64_t>(to_int(a[i + 1])), a[i]});
+                             if (m_test_lobbies.empty()) m_friend_lobbies.clear();
+                             m_friends_at = 0;
+                             update_menu_buttons();
+                             return std::string("{\"ok\":true}");
                          }
                          const uint16_t port = static_cast<uint16_t>(a.size() > 1 ? to_int(a[1]) : 27700);
                          std::string err;
@@ -3214,7 +3370,7 @@ class GlimmithCoopNative : public CppUserModBase
             }
             else if (a[0] == "click" && a.size() > 1)
             {
-                const MenuAction want = a[1] == "host" ? MenuAction::Host : a[1] == "invite" ? MenuAction::Invite : a[1] == "update" ? MenuAction::Update : a[1] == "follow" ? MenuAction::Follow : a[1] == "progress" ? MenuAction::Progress : MenuAction::Leave;
+                const MenuAction want = a[1] == "join" ? MenuAction::Join : a[1] == "join2" ? MenuAction::Join2 : a[1] == "host" ? MenuAction::Host : a[1] == "invite" ? MenuAction::Invite : a[1] == "update" ? MenuAction::Update : a[1] == "follow" ? MenuAction::Follow : a[1] == "progress" ? MenuAction::Progress : MenuAction::Leave;
                 for (const auto& b : m_menu_buttons)
                     if (b.action == want)
                         if (auto* fn = b.widget->GetFunctionByNameInChain(
@@ -3227,7 +3383,7 @@ class GlimmithCoopNative : public CppUserModBase
                 auto* fn = b.holder->GetFunctionByNameInChain(STR("GetVisibility"));
                 std::string vis = fn ? invoke(b.holder, fn, {}) : "?";
                 const auto p = vis.find("\"ReturnValue\":");
-                const char* nm = b.action == MenuAction::Host ? "host" : b.action == MenuAction::Invite ? "invite" : b.action == MenuAction::Update ? "update" : b.action == MenuAction::Follow ? "follow" : b.action == MenuAction::Progress ? "progress" : "leave";
+                const char* nm = b.action == MenuAction::Join ? "join" : b.action == MenuAction::Join2 ? "join2" : b.action == MenuAction::Host ? "host" : b.action == MenuAction::Invite ? "invite" : b.action == MenuAction::Update ? "update" : b.action == MenuAction::Follow ? "follow" : b.action == MenuAction::Progress ? "progress" : "leave";
                 lines.push_back(std::string(nm) + " visibility=" + (p != std::string::npos ? vis.substr(p + 14, 1) : "?") +
                                 (b.action == MenuAction::Update ? " text=" + narrow(m_update_label) : std::string()));
             }

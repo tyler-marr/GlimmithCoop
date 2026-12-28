@@ -19,7 +19,7 @@ To uninstall, run the Setup exe with `/Uninstall`, or delete `dwmapi.dll` and th
 ## Playing together
 
 - **Host:** press **Esc → Host co-op** and pick friends in the Steam invite list. **Invite friends** opens the list again, and **End co-op** ends the session.
-- **Join:** accept the host's Steam invite. If the game is closed, Steam starts it and it joins on its own.
+- **Join:** when a Steam friend is in co-op, press **Esc → Join (their name)**. Or accept the host's Steam invite; if the game is closed, Steam starts it and it joins on its own. Messages at the top of the screen say what's happening and what to do next, for example which save to load.
 - When the host opens a puzzle, everyone is taken into it with the host's board. Borders, merges, paint, notes, erasing, undo, redo, restart and clear notes stay in step for everyone. Undo is shared: it removes the latest action by anyone.
 - You see everyone's cursor with their name, on the puzzle and on the map. While someone drags, a live trail follows their stroke.
 - On the map you start where the host is, both when you join and after a puzzle, and can then move freely. **Esc → Follow host's view** keeps your view with the host's until you move it yourself.

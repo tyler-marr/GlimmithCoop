@@ -17,7 +17,7 @@ function Running {
 }
 if ($Quit) {
     $p = Running
-    if ($p) { Stop-Process -Id $p.Id -Force; $p.WaitForExit(10000) | Out-Null; "stopped copy $Name ($($p.Id))" } else { "copy $Name isn't running" }
+    if ($p) { Stop-Process -Id $p.Id -Force; if (-not $p.WaitForExit(40000)) { throw "copy $Name is still closing" }; "stopped copy $Name ($($p.Id))" } else { "copy $Name isn't running" }
     return
 }
 if (Running) { throw "copy $Name is already running" }

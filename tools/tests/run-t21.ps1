@@ -14,7 +14,7 @@ $feed = Start-Job {
     $c = $l.GetContext(); $b = [Text.Encoding]::UTF8.GetBytes('{"tag_name":"v9.9.9","assets":[{"digest":"sha256:00","browser_download_url":"http://127.0.0.1:27799/none.zip"}]}')
     $c.Response.OutputStream.Write($b, 0, $b.Length); $c.Response.Close(); Start-Sleep 1; $l.Stop()
 }
-& "$tools\run-game.ps1" -NoLoad | Select-Object -Last 1
+if ($env:GCOOP_TEST) { & "$tools\sandbox.ps1" $env:GCOOP_TEST } else { & "$tools\run-game.ps1" -NoLoad | Select-Object -Last 1 }
 WaitFor { (Bridge @("find", "MainMenu")).count -gt 0 } 60 | Out-Null
 Start-Sleep -Seconds 2
 Bridge @("call", "MainMenu", "BndEvt__WBP_MainMenu_SettingsButton_K2Node_ComponentBoundEvent_13_OnClicked__DelegateSignature") | Out-Null

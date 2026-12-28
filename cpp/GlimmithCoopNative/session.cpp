@@ -158,7 +158,6 @@ namespace session
         m_target_puzzle.clear();
         m_wait_map = false;
         m_close_wanted = false;
-        m_wait_notice_for.clear();
         m_next_cseq = 1;
         m_hash_sent_seq = 0;
         m_depth_mark = 0;
@@ -445,7 +444,9 @@ namespace session
             // campaign). Once it is, ask for the host's current board. Two looks in a row, so a map
             // that has only just appeared gets time to finish loading.
             m_last_map_check = now;
-            m_map_seen = m_game.puzzle_on_map(m_target_puzzle) == GameApi::OnMap::Ready ? m_map_seen + 1 : 0;
+            const auto on_map = m_game.puzzle_on_map(m_target_puzzle);
+            m_wait_loading = on_map != GameApi::OnMap::No;
+            m_map_seen = on_map == GameApi::OnMap::Ready ? m_map_seen + 1 : 0;
             if (m_map_seen >= 2)
             {
                 m_wait_map = false;
@@ -490,14 +491,9 @@ namespace session
             m_last_open_attempt = now;
             const bool loading = on_map == GameApi::OnMap::Loading;
             note((loading ? "map still loading, waiting to open " : "puzzle not found on this map: ") + m_target_puzzle);
-            // A SYNC answer while still waiting would repeat the message.
-            if (!loading && m_wait_notice_for != m_target_puzzle)
-            {
-                notice("Can't follow the host yet: load the same campaign (base game or DLC).");
-                m_wait_notice_for = m_target_puzzle;
-            }
             m_follow = Follow::Idle;
             m_wait_map = true;
+            m_wait_loading = on_map != GameApi::OnMap::No;
             m_map_seen = 0;
             m_last_map_check = now;
         }
@@ -882,7 +878,6 @@ namespace session
             m_follow = Follow::Idle;
             m_target_puzzle.clear();
             m_wait_map = false;
-            m_wait_notice_for.clear();
             m_buffer.clear();
             m_pending.clear();
             m_deferred_orders.clear();
@@ -1057,7 +1052,7 @@ namespace session
         {
             m_hello_sent = 0;
             notice(std::string("No answer from the host yet. Check you both have the same GlimmithCoop version (you have ") +
-                   kModVersion + ").");
+                   kModVersion + "). To stop trying: Esc, Leave co-op.");
         }
 
         // 3. Follow the host.

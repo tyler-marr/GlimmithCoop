@@ -25,13 +25,26 @@ namespace steam
     // Dispatches Steam callbacks (lobby results, invites). Call every game-thread pump.
     void run_callbacks();
 
+    // The Steam overlay can show (it's off in some setups, and then the invite list never opens).
+    bool overlay_on();
+
+    // Friends playing this game who are in a co-op lobby we could join, one per lobby.
+    struct FriendLobby
+    {
+        uint64_t lobby;
+        std::string name;
+        bool operator==(const FriendLobby&) const = default;
+    };
+    std::vector<FriendLobby> friend_lobbies();
+    std::string friends_summary(); // counts, for tests
+
     // Lobby manager. One lobby at a time.
     class Lobby
     {
       public:
         // Called when a lobby we created or joined is ready: (lobby id, we are the owner).
         using ReadyFn = std::function<void(uint64_t lobby, bool is_owner)>;
-        using FailFn = std::function<void(const std::string& why)>;
+        using FailFn = std::function<void(const std::string& why, const std::string& detail)>; // for the player; for the log
         // Called when the player accepts a Steam invite / clicks "Join Game" for our app.
         using InviteFn = std::function<void(uint64_t lobby, uint64_t friend_id)>;
 
@@ -50,7 +63,7 @@ namespace steam
         uint64_t id() const { return m_lobby; }
         uint64_t owner() const;
         std::vector<uint64_t> members() const;
-        std::string state() const { return m_state; }
+        const std::string& state() const { return m_state; } // idle, creating, joining, owner or member
 
         // Internal: called by the callback objects.
         void handle_created(int result, uint64_t lobby, bool io_failure);
