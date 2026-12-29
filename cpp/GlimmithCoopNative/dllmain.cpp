@@ -1293,6 +1293,21 @@ class GlimmithCoopNative : public CppUserModBase
         return m_menu_in_viewport.get<bool>(STR("ReturnValue"));
     }
 
+    // The Esc menu is on the page with our buttons, not on Settings. Its pages sit in a
+    // WidgetSwitcher, which must be showing the branch the Resume button is in.
+    bool menu_first_page()
+    {
+        if (!menu_alive()) return false;
+        UObject* child = ptr_prop(m_menu_owner, STR("ResumeButton"));
+        for (int i = 0; i < 16 && child; ++i)
+        {
+            UObject* parent = call_obj(child, STR("GetParent"));
+            if (parent && parent->GetClassPrivate()->GetName() == STR("WidgetSwitcher") && call_obj(parent, STR("GetActiveWidget")) != child) return false;
+            child = parent;
+        }
+        return true;
+    }
+
     void paint_map_overlay(UFunction* on_paint, void* parms)
     {
         ++m_dbg_map_paints;
@@ -1926,7 +1941,7 @@ class GlimmithCoopNative : public CppUserModBase
     void progress_tick()
     {
         auto* pc = cached(s_view_pc, STR("PlayerController"));
-        const bool want = m_progress_open && menu_open();
+        const bool want = m_progress_open && menu_open() && menu_first_page();
         if (m_progress_overlay && (!want || m_progress_overlay_pc.Get() != pc))
         {
             hud::ParamCall remove;
@@ -3346,7 +3361,7 @@ class GlimmithCoopNative : public CppUserModBase
                     for (int n : row.solved) l += "|" + std::to_string(n);
                     out.push_back(l + "|" + std::to_string(row.total));
                 }
-                return "{\"ok\":true,\"open\":" + std::string(m_progress_open ? "true" : "false") + ",\"rows\":" + json_lines(out) + "}";
+                return "{\"ok\":true,\"open\":" + std::string(m_progress_open ? "true" : "false") + ",\"shown\":" + (m_progress_overlay ? "true" : "false") + ",\"rows\":" + json_lines(out) + "}";
             }
             if (a[0] == "inject") inject_menu_buttons(escape);
             else if (a[0] == "show")

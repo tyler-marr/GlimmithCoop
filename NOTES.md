@@ -513,6 +513,8 @@ First two-player Steam session on 0.9 showed 289 desyncs on 0791. Causes found a
 - (0.9.10) Line positions are in UI units but thickness is in pixels, so 0.9.9 showed
   stripes above 1080p. Thickness is now multiplied by the geometry's Scale and the strips overlap.
   Check drawing at several sizes in a copy: `console "r.SetRes 2560x1440w"` (-ResX is ignored).
+- (0.9.12) Settings is page 1 of the Esc menu's own WidgetSwitcher, so the menu still counts as open
+  there; the panel now also needs the page with the Resume button to be active. tools/progresspage.js <copy>.
 - tools/progresstest.js <copy>: every count against the game's GetSolvedPuzzleCount.
 
 ## Joining (0.9.10)
