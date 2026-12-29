@@ -463,6 +463,12 @@ First two-player Steam session on 0.9 showed 289 desyncs on 0791. Causes found a
   puzzle map; opening the host's puzzle there added an entry and the loop ran past its end. The pump
   now runs after the engine tick, so never inside the game's own work.
 
+## Menu open when the host opens a puzzle (0.9.14)
+- The Esc menu stayed on top of the puzzle, both taking clicks. open_puzzle now calls close_menu first:
+  Settings' Back button event (ResumeButton_1) if on that page, then the menu's BP_Close. The game's Esc
+  handler (0xDE5AE0) just does AddToViewport(0) and BP_EscapeMenuOpened, and doesn't reset the page.
+- Test: tools/menufollow.js <copy>.
+
 ## Update button in Settings (0.9.8)
 - No automatic checks any more: GitHub is asked only when the player presses "Check for updates" on
   the settings screen (main menu and pause menu both embed a WBP_SettingsMenu; ours is added on its

@@ -4,7 +4,8 @@ const { gc, sleep } = require('./gc'); const c = process.argv[2] || 'a'; let bad
   const E = 'WBP_EscapeMenu_C';
   const sw = (await gc(c, 'find WidgetSwitcher')).objects.find(o => /Transient.*WBP_EscapeMenu_C_\d+\.WidgetTree\.WidgetSwitcher/.test(o)).match(/@ (0x\w+)/)[1];
   const ck = async (what, want) => {
-    await sleep(500); const r = await gc(c, 'menu progress'), page = (await gc(c, `call ${sw} GetActiveWidgetIndex`)).outputs.ReturnValue;
+    let r; await sleep(500); for (const t = Date.now(); (r = await gc(c, 'menu progress')).shown !== want && Date.now() - t < 4000;) await sleep(100); // a copy can be slow
+    const page = (await gc(c, `call ${sw} GetActiveWidgetIndex`)).outputs.ReturnValue;
     const ok = r.shown === want; if (!ok) bad++; console.log(ok ? 'ok  ' : 'FAIL', what, `page=${page} on=${r.open} shown=${r.shown}`);
   };
   await gc(c, 'menu inject'); await gc(c, `call ${sw} SetActiveWidgetIndex 0`); await gc(c, 'menu show');

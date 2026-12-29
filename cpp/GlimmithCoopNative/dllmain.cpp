@@ -1323,6 +1323,20 @@ class GlimmithCoopNative : public CppUserModBase
         return true;
     }
 
+    // Closes the Esc menu as the player would: Back out of Settings, then Resume. Left open, it
+    // stays on top of a puzzle the host opens, with both taking clicks.
+    void close_menu()
+    {
+        if (!menu_open()) return;
+        if (!menu_first_page())
+            if (auto* settings = ptr_prop(m_menu_owner, STR("WBP_SettingsMenu")))
+                if (auto* back = settings->GetFunctionByNameInChain(
+                        STR("BndEvt__WBP_SettingsMenu_ResumeButton_1_K2Node_ComponentBoundEvent_0_OnClicked__DelegateSignature")))
+                    invoke(settings, back, {});
+        if (auto* close = m_menu_owner->GetFunctionByNameInChain(STR("BP_Close"))) invoke(m_menu_owner, close, {});
+        net_note("closed the menu to follow the host");
+    }
+
     void paint_map_overlay(UFunction* on_paint, void* parms)
     {
         ++m_dbg_map_paints;
@@ -3058,6 +3072,7 @@ class GlimmithCoopNative : public CppUserModBase
         api.open_puzzle = [this](const std::string& path) {
             auto* cube = find_cube_by_path(path);
             if (!cube) return false;
+            close_menu();
             // Direct call (works whatever the camera or mouse is doing, and for puzzles this save
             // hasn't unlocked); fall back to the simulated click if natives are off.
             bool forced = false;
