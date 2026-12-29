@@ -528,6 +528,18 @@ First two-player Steam session on 0.9 showed 289 desyncs on 0791. Causes found a
 - t19, t20 and t21 run in a copy too ($env:GCOOP_TEST = "a", copy stopped), beside a normal game.
 - tools/jointest.js menu|other|button (copies; `net friend-dev <name> <port>` makes up friends).
 
+## Zip only, ready for a wider audience (0.9.11)
+- No Setup exe any more: players extract the zip by hand once, then use the in-game updater.
+  **The files must stay under `mod\` in the zip:** updaters from 0.9.2 on look for them there.
+- The zip has only UE4SS and GlimmithCoopNative (started by its enabled.txt). UE4SS's own console and
+  cheat mods, and mods.txt, are left out. The updater never deletes files, so older installs keep them.
+- Entries use forward slashes (Compress-Archive in PowerShell 5.1 writes backslashes, which only
+  Windows tools accept).
+- The test bridge only starts in a test copy (GCOOP_TEST) or if `test-bridge.txt` is in the mod's
+  folder; deploy.ps1 creates it. Released builds have no open pipe.
+- A message that can't be parsed is logged and skipped instead of crashing the game.
+- /PDBALTPATH keeps the build machine's paths out of the DLL; package.ps1 refuses a DLL that has any.
+
 ## Test copies beside a normal game
 - tools/sandbox.ps1 a|b: copies in ..\\GlimmithSandbox (game, game-b), own saves with -UserDir, no
   window (-RenderOffScreen), GCOOP_TEST gives the bridge its own pipe and keeps the mod off Steam.

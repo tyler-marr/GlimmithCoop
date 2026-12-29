@@ -331,13 +331,13 @@ namespace gcoop::update
                     old += kOldSuffix;
                     if (!MoveFileExW(dst.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING))
                         return fail(s, "couldn't replace " + rel.string() + " (" + std::to_string(GetLastError()) +
-                                           "). Quit the game and run the Setup exe instead.");
+                                           "). Quit the game and install the zip from GitHub by hand instead.");
                 }
                 if (!CopyFileW(it->path().c_str(), dst.c_str(), FALSE))
                 {
                     const DWORD e = GetLastError();
                     if (!old.empty()) MoveFileExW(old.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
-                    return fail(s, "couldn't write " + rel.string() + " (" + std::to_string(e) + "). Quit the game and run the Setup exe instead.");
+                    return fail(s, "couldn't write " + rel.string() + " (" + std::to_string(e) + "). Quit the game and install the zip from GitHub by hand instead.");
                 }
                 // Not in use (a script, say)? Then the old copy can go now.
                 if (!old.empty()) DeleteFileW(old.c_str());

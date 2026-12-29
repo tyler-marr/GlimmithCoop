@@ -27,6 +27,8 @@ if (Test-Path $dll) {
     New-Item -ItemType Directory -Force (Join-Path $ndst "dlls") | Out-Null
     Copy-Item $dll (Join-Path $ndst "dlls\main.dll") -Force
     New-Item -ItemType File -Force (Join-Path $ndst "enabled.txt") | Out-Null
+    # Developer installs only: lets tools\gcoop.ps1 and gc.js control the game.
+    New-Item -ItemType File -Force (Join-Path $ndst "test-bridge.txt") | Out-Null
     Write-Host "Deployed C++ mod to $ndst"
 } else {
     Write-Host "C++ mod not built yet (no $dll), skipped"

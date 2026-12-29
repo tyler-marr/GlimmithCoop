@@ -4,6 +4,7 @@
 #include "bridge.hpp"
 
 #include <chrono>
+#include <filesystem>
 #include <sstream>
 
 namespace gcoop
@@ -89,8 +90,24 @@ namespace gcoop
         return s;
     }
 
+    // The bridge can do anything to the game, so players never get it: it needs a test copy
+    // (GCOOP_TEST) or the file test-bridge.txt in the mod's folder, which deploy.ps1 creates.
+    static bool bridge_allowed()
+    {
+        if (!test_copy_name().empty()) return true;
+        HMODULE self{};
+        wchar_t path[MAX_PATH * 2]{};
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(&bridge_allowed), &self) ||
+            !GetModuleFileNameW(self, path, static_cast<DWORD>(std::size(path))))
+            return false;
+        std::error_code ec;
+        return std::filesystem::exists(std::filesystem::path(path).parent_path().parent_path() / L"test-bridge.txt", ec);
+    }
+
     void TestBridge::start()
     {
+        if (!bridge_allowed()) return;
         if (m_running.exchange(true)) return;
         m_thread = std::thread([this] { serve(); });
     }
@@ -109,7 +126,7 @@ namespace gcoop
         while (m_running)
         {
             HANDLE pipe = CreateNamedPipeW(pipe_name().c_str(), PIPE_ACCESS_DUPLEX,
-                                           PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 64 * 1024, 64 * 1024, 0, nullptr);
+                                           PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 64 * 1024, 64 * 1024, 0, nullptr);
             if (pipe == INVALID_HANDLE_VALUE)
             {
                 std::this_thread::sleep_for(std::chrono::seconds(1));

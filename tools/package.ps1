@@ -1,8 +1,8 @@
-# Builds an install zip for another player: UE4SS + the GlimmithCoopNative mod, ready to extract
-# into "<game>\Geri\Binaries\Win64". Debug consoles are switched off in the packaged settings.
-#   package.ps1 [-Version 0.5]
+# Builds the release zip: UE4SS + the GlimmithCoopNative mod, to extract by hand once. After that
+# players update from inside the game (updater.hpp), which needs the files under "mod\" in the zip.
+#   package.ps1 -Version 0.9.11 [-GameDir <game with UE4SS 4.0.0 installed>]
 param(
-    [string]$Version = "0.5-steam-test",
+    [Parameter(Mandatory)] [string]$Version,
     [string]$GameDir = "C:\Program Files (x86)\Steam\steamapps\common\The Artisan of Glimmith"
 )
 $ErrorActionPreference = "Stop"
@@ -10,28 +10,19 @@ $root = Split-Path $PSScriptRoot
 $win64 = Join-Path $GameDir "Geri\Binaries\Win64"
 $dll = Join-Path $root "cpp\build\GlimmithCoopNative\Game__Shipping__Win64\GlimmithCoopNative.dll"
 if (-not (Test-Path $dll)) { throw "build the mod first ($dll missing)" }
+if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($dll)) -match '[A-Za-z]:\\Users\\') { throw "the DLL contains a path from this PC" }
 
 $stage = Join-Path $root "dist\stage"
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-New-Item -ItemType Directory -Force $stage | Out-Null
-
-# Installer: Install.cmd / Uninstall.cmd at the top, the script in installer\, payload in mod\
-$inst = Join-Path $PSScriptRoot "installer"
-Copy-Item (Join-Path $inst "Install.cmd"), (Join-Path $inst "Uninstall.cmd") $stage
-New-Item -ItemType Directory -Force (Join-Path $stage "installer") | Out-Null
-Copy-Item (Join-Path $inst "install.ps1") (Join-Path $stage "installer")
 $payload = Join-Path $stage "mod"
-New-Item -ItemType Directory -Force $payload | Out-Null
-
-# UE4SS core (from the installed copy), without logs, dumps or our dev mods
-Copy-Item (Join-Path $win64 "dwmapi.dll") $payload
 $u = Join-Path $payload "ue4ss"
 New-Item -ItemType Directory -Force $u | Out-Null
+
+# UE4SS core only: none of its console, cheat or sample mods, and no mods.txt (so a player's own
+# list is never overwritten). Our mod is started by its enabled.txt.
+Copy-Item (Join-Path $win64 "dwmapi.dll") $payload
 foreach ($f in "UE4SS.dll", "UE4SS-settings.ini", "LICENSE") { Copy-Item (Join-Path $win64 "ue4ss\$f") $u }
 Copy-Item (Join-Path $win64 "ue4ss\UE4SS_SDK_Backends") $u -Recurse
-New-Item -ItemType Directory -Force (Join-Path $u "Mods") | Out-Null
-Get-ChildItem (Join-Path $win64 "ue4ss\Mods") | Where-Object { $_.Name -notin @("GlimmithCoop", "GlimmithCoopNative") } |
-    ForEach-Object { Copy-Item $_.FullName (Join-Path $u "Mods") -Recurse }
 
 # Settings: no debug console windows for players
 $ini = Join-Path $u "UE4SS-settings.ini"
@@ -46,43 +37,43 @@ Copy-Item $dll (Join-Path $m "dlls\main.dll")
 New-Item -ItemType File -Force (Join-Path $m "enabled.txt") | Out-Null
 
 @"
-GlimmithCoop $Version - co-op mod for The Artisan of Glimmith (TEST BUILD)
+GlimmithCoop $Version - co-op mod for The Artisan of Glimmith
+https://github.com/tyler-marr/GlimmithCoop
 
 Install
-  1. Quit the game if it's running.
-  2. Extract this whole zip anywhere (for example your Downloads folder).
-  3. Double-click Install.cmd. It finds the game through Steam, backs up your saves, and copies
-     the mod into place. If Windows shows "Windows protected your PC", choose More info > Run anyway.
-  4. Start the game from Steam as usual.
+  1. Quit the game.
+  2. In Steam, right-click The Artisan of Glimmith > Manage > Browse local files.
+     Open Geri, then Binaries, then Win64 (it contains Geri-Win64-Shipping.exe).
+  3. Open this zip's "mod" folder and copy both things in it, dwmapi.dll and the ue4ss folder,
+     into Win64.
+  4. Start the game from Steam. Settings should now have a "Check for updates" button.
 
-  Manual install instead: copy everything inside the "mod" folder (dwmapi.dll and the ue4ss
-  folder) into the game's Geri\Binaries\Win64 folder, next to Geri-Win64-Shipping.exe.
+Play
+  Host: Esc > Host co-op.   Join: Esc > Join (friend's name), or accept their Steam invite.
+
+Update
+  In the game: Settings > Check for updates.
 
 Uninstall
-  Double-click Uninstall.cmd, or delete dwmapi.dll and the ue4ss folder from Geri\Binaries\Win64.
+  Quit the game and delete dwmapi.dll and the ue4ss folder from Win64.
 
-Joining a co-op session (this test build)
-  - Accept your friend's Steam invite (Shift+Tab overlay or the Steam chat link).
-    The game joins automatically; if the game is closed, Steam starts it first.
-
-Notes
-  - This build only works with the exact game version it was made for. If the game updates,
-    the mod switches its co-op features off instead of crashing.
-  - Install.cmd copies your saves to %LOCALAPPDATA%\Geri\Saved\SaveGames-backup-<date> first.
+This is a fan-made mod, not affiliated with the game's developers.
+GlimmithCoop is under the MIT licence (LICENSE.txt). It includes UE4SS, also MIT
+(mod\ue4ss\LICENSE).
 "@ | Set-Content (Join-Path $stage "README.txt") -Encoding utf8
 
+Copy-Item (Join-Path $root "LICENSE") (Join-Path $stage "LICENSE.txt")
+
+# Zipped entry by entry: Compress-Archive writes backslashes, which only Windows tools accept.
 $zip = Join-Path $root "dist\GlimmithCoop-$Version.zip"
 if (Test-Path $zip) { Remove-Item $zip }
-Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+$archive = [IO.Compression.ZipFile]::Open($zip, 'Create')
+try {
+    Get-ChildItem $stage -Recurse -File | ForEach-Object {
+        $name = $_.FullName.Substring($stage.Length + 1).Replace('\', '/')
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $_.FullName, $name, 'Optimal') | Out-Null
+    }
+} finally { $archive.Dispose() }
 Remove-Item $stage -Recurse -Force
-
-# Self-installing exe: the zip embedded in a small console program (tools\installer\Setup.cs).
-$csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-$exe = Join-Path $root "dist\GlimmithCoop-$Version-Setup.exe"
-$ver = ($Version -replace '[^0-9.].*$', '').TrimEnd('.'); if (($ver -split '\.').Count -lt 2) { $ver += ".0" }
-$asm = Join-Path $env:TEMP "gcoop-setup-version.cs"
-"[assembly: System.Reflection.AssemblyVersion(`"$ver`")] [assembly: System.Reflection.AssemblyInformationalVersion(`"$Version`")]" | Set-Content $asm
-& $csc /nologo /target:exe /platform:anycpu /optimize "/out:$exe" "/resource:$zip,payload.zip" `
-    /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll (Join-Path $inst "Setup.cs") $asm
-if ($LASTEXITCODE -ne 0) { throw "csc failed" }
-Get-Item $zip, $exe | Select-Object FullName, @{n = "MB"; e = { [math]::Round($_.Length / 1MB, 1) } }
+Get-Item $zip | Select-Object FullName, @{n = "MB"; e = { [math]::Round($_.Length / 1MB, 1) } }

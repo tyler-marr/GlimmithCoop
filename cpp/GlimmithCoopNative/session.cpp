@@ -1033,7 +1033,11 @@ namespace session
                 }
                 break;
             case net::Event::Kind::Line:
-                on_line(e.peer, e.line);
+                try { on_line(e.peer, e.line); }
+                catch (const std::exception& x) // a garbled message must not take the game down
+                {
+                    note("bad message from " + std::to_string(e.peer) + " (" + x.what() + "): " + e.line.substr(0, 80));
+                }
                 break;
             }
             if (!m_transport) return;

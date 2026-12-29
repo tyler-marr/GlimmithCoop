@@ -784,7 +784,7 @@ class GlimmithCoopNative : public CppUserModBase
 
         register_commands();
         m_bridge.start();
-        Output::send<LogLevel::Verbose>(STR("[GCoopN] ready; test bridge on \\\\.\\pipe\\GlimmithCoopTest\n"));
+        Output::send<LogLevel::Verbose>(STR("[GCoopN] ready\n"));
     }
 
   private:
