@@ -64,7 +64,7 @@ Once you're connected:
 - **Undo is shared:** it takes back the latest move, whoever made it.
 - **Colours are shared:** changing the colour wheel changes it for everyone.
 - **Map:** you start where the host is and can then move freely. **Esc → Follow host's view** keeps you with them.
-- **Progress:** squares above a puzzle show who has solved it. **Esc → Puzzle progress** counts solved puzzles by area for each player.
+- **Progress:** squares above a puzzle show who has solved it. **Esc → Puzzle progress** counts solved puzzles by area for each player, and yours by difficulty. A number like (+22) is how many more open later.
 - **Locked areas and puzzles:** whatever the host has open is open to you while you're connected. Afterwards it's locked again on your save, except puzzles you solved together.
 
 ## Troubleshooting

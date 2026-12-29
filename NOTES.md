@@ -458,6 +458,11 @@ First two-player Steam session on 0.9 showed 289 desyncs on 0791. Causes found a
   crashes inside the game. A client now leaves 1 s (kSettleMs) between opening and closing.
 - Test t20 opens and closes a puzzle 160 times across a load. 0.9.7 crashed in it (tried once).
 
+- Third crash (0.9.13, found by t20; older versions have it too): the mod's work ran after any
+  ProcessEvent call. The game's save loader (0xDE7790) calls cube events while looping over the save's
+  puzzle map; opening the host's puzzle there added an entry and the loop ran past its end. The pump
+  now runs after the engine tick, so never inside the game's own work.
+
 ## Update button in Settings (0.9.8)
 - No automatic checks any more: GitHub is asked only when the player presses "Check for updates" on
   the settings screen (main menu and pause menu both embed a WBP_SettingsMenu; ours is added on its
@@ -515,6 +520,12 @@ First two-player Steam session on 0.9 showed 289 desyncs on 0791. Causes found a
   Check drawing at several sizes in a copy: `console "r.SetRes 2560x1440w"` (-ResX is ignored).
 - (0.9.12) Settings is page 1 of the Esc menu's own WidgetSwitcher, so the menu still counts as open
   there; the panel now also needs the page with the Resume button to be active. tools/progresspage.js <copy>.
+- (0.9.13) Columns per difficulty (cube GetPuzzleDifficulty, 1-7), and only open puzzles are counted;
+  the rest are shown as (+n). Phases are the cube's UnlockCategory: 0 main path, 1 AreaCompletion, 2
+  GameCompletion. Seen in both saves: category 1 is locked at 25 solved with second goal
+  (silverObjective) 30 and open at 16 with 13, so it opens there; a few open early (unlocked byte).
+  Category 2 stays locked past every goal; from its name it opens after the campaign (not seen).
+  Bridge: areas (goals and puzzles), menu progress (detail).
 - tools/progresstest.js <copy>: every count against the game's GetSolvedPuzzleCount.
 
 ## Joining (0.9.10)

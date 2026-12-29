@@ -8,6 +8,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -662,26 +663,20 @@ class GlimmithCoopNative : public CppUserModBase
         m_fn_on_paint = FName(STR("OnPaint"), FNAME_Add);
         m_fn_menu_click = FName(STR("BndEvt__WBP_MenuButton_Button_109_K2Node_ComponentBoundEvent_2_OnButtonClickedEvent__DelegateSignature"), FNAME_Add);
 
+        // The mod's own work runs between frames. It used to run after any ProcessEvent call, which can
+        // be in the middle of the game's own work: opening the host's puzzle while the game was going
+        // through its saved puzzles added one to that list and crashed it.
+        Hook::RegisterEngineTickPostCallback(
+            [this](Hook::TCallbackIterationData<void>&, UEngine*, float, bool) {
+                m_ticking = true;
+                m_game_thread = GetCurrentThreadId();
+                pump();
+            },
+            {false, true, STR("GlimmithCoopNative"), STR("Pump")});
         Hook::RegisterProcessEventPostCallback(
             [this](Hook::TCallbackIterationData<void>&, UObject* context, UFunction* function, void* parms) {
-                // ProcessEvent runs constantly on the game thread: use it as our game-thread pump.
                 m_game_thread = GetCurrentThreadId();
-                // Work run from here calls back into ProcessEvent, which re-enters this hook;
-                // never pump recursively (that overflowed the stack once).
-                if (!m_pumping)
-                {
-                    m_pumping = true;
-                    m_queue.drain();
-                    if (m_enter_cube) pump_enter();
-                    // Networking at most every 10 ms (this hook fires thousands of times a frame).
-                    const uint64_t now_ms = GetTickCount64();
-                    if (now_ms - m_last_net_ms >= 10)
-                    {
-                        m_last_net_ms = now_ms;
-                        net_tick(now_ms);
-                    }
-                    m_pumping = false;
-                }
+                if (!m_ticking) pump(); // only until the first engine tick
                 if (!function) return;
                 const FName fn = function->GetFName();
                 if (fn == m_fn_on_paint)
@@ -788,6 +783,26 @@ class GlimmithCoopNative : public CppUserModBase
     }
 
   private:
+    bool m_ticking{false};
+
+    // Queued work and networking, on the game thread.
+    void pump()
+    {
+        // Work run from here calls ProcessEvent, which can end up here again;
+        // never pump recursively (that overflowed the stack once).
+        if (m_pumping) return;
+        m_pumping = true;
+        m_queue.drain();
+        if (m_enter_cube) pump_enter();
+        const uint64_t now_ms = GetTickCount64();
+        if (now_ms - m_last_net_ms >= 10)
+        {
+            m_last_net_ms = now_ms;
+            net_tick(now_ms);
+        }
+        m_pumping = false;
+    }
+
     // ---------------- cursors ----------------
 
     void bind_pc_calls(UObject* pc)
@@ -1841,14 +1856,21 @@ class GlimmithCoopNative : public CppUserModBase
     struct Area
     {
         std::wstring name;
-        std::vector<std::string> stems;
+        // Phase (the game's UnlockCategory): 0 the main path, 1 extras that open at the area's
+        // second goal (silverObjective), 2 extras for after the campaign.
+        struct Puzzle { std::string stem; int difficulty; int phase; FWeakObjectPtr cube; };
+        std::vector<Puzzle> puzzles;
+        int second_goal;
         float x;
     };
+    static constexpr int kDifficulties = 7;
     struct ProgressRow
     {
         std::wstring name;
         std::vector<int> solved; // per column; -1 unknown
-        int total;
+        int total;               // all puzzles; the ones nobody has open yet are "later"
+        int later;
+        std::array<int, kDifficulties> level_solved, level_total; // by us, of the open ones
     };
     std::vector<Area> m_areas;
     FWeakObjectPtr m_areas_pc;
@@ -1858,6 +1880,14 @@ class GlimmithCoopNative : public CppUserModBase
     bool m_progress_open{false};
     UObject* m_progress_overlay{nullptr};
     FWeakObjectPtr m_progress_overlay_pc;
+
+    static int cube_difficulty(UObject* cube)
+    {
+        hud::ParamCall d;
+        if (!d.bind(cube, STR("GetPuzzleDifficulty"))) return 0;
+        d.call(cube);
+        return d.get<int32_t>(STR("ReturnValue"));
+    }
 
     void build_areas()
     {
@@ -1876,9 +1906,16 @@ class GlimmithCoopNative : public CppUserModBase
             Area area{};
             std::set<std::string> stems;
             for (auto* cube : game::read_tarray<UObject*>(c, static_cast<size_t>(cubes->GetOffset_ForInternal())))
-                if (cube) stems.insert(puzzle_stem(puzzle_path(cube)));
+            {
+                if (!cube) continue;
+                const std::string stem = puzzle_stem(puzzle_path(cube));
+                if (!stems.insert(stem).second) continue;
+                auto* phase = cube->GetValuePtrByPropertyNameInChain<uint8_t>(STR("UnlockCategory"));
+                area.puzzles.push_back({stem, cube_difficulty(cube), phase ? *phase : 0, FWeakObjectPtr(cube)});
+            }
             if (stems.empty()) continue;
-            area.stems.assign(stems.begin(), stems.end());
+            auto* goal = c->GetValuePtrByPropertyNameInChain<int32_t>(STR("silverObjective"));
+            area.second_goal = goal ? *goal : 0;
             hud::ParamCall to_string;
             if (to_string.bind(text_lib, STR("Conv_TextToString")))
             {
@@ -1920,20 +1957,43 @@ class GlimmithCoopNative : public CppUserModBase
             sets.push_back(&mine);
         }
         m_progress_rows.clear();
-        std::set<std::string> all;
+        std::map<std::string, Counted> all; // a puzzle can count for two areas
         for (const auto& area : m_areas)
         {
-            m_progress_rows.push_back(count_row(area.name, area.stems, sets));
-            all.insert(area.stems.begin(), area.stems.end());
+            // The second goal opens the area's extras, for anyone who reached it. A few puzzles open
+            // early, and the late ones have no goal here: those count once unlocked or solved.
+            const bool extras = area.second_goal > 0 && std::any_of(sets.begin(), sets.end(), [&](const auto* set) {
+                return set && std::count_if(area.puzzles.begin(), area.puzzles.end(), [&](const auto& p) { return set->count(p.stem) > 0; }) >= area.second_goal;
+            });
+            std::map<std::string, Counted> puzzles;
+            for (const auto& p : area.puzzles)
+            {
+                auto* cube = p.cube.Get();
+                const bool is_open = p.phase == 0 || (p.phase == 1 && extras) || (cube && game::read<uint8_t>(reinterpret_cast<uintptr_t>(cube) + game::kCubeUnlocked)) ||
+                                     std::any_of(sets.begin(), sets.end(), [&](const auto* set) { return set && set->count(p.stem) > 0; });
+                puzzles[p.stem] = {p.difficulty, is_open};
+                auto& total = all.try_emplace(p.stem, Counted{p.difficulty, false}).first->second;
+                total.open = total.open || is_open;
+            }
+            m_progress_rows.push_back(count_row(area.name, puzzles, sets, mine));
         }
-        m_progress_rows.push_back(count_row(L"Total", {all.begin(), all.end()}, sets)); // a puzzle can count for two areas
+        m_progress_rows.push_back(count_row(L"Total", all, sets, mine));
     }
 
-    static ProgressRow count_row(const std::wstring& name, const std::vector<std::string>& stems, const std::vector<const std::set<std::string>*>& sets)
+    struct Counted { int difficulty; bool open; };
+    static ProgressRow count_row(const std::wstring& name, const std::map<std::string, Counted>& puzzles, const std::vector<const std::set<std::string>*>& sets,
+                                 const std::set<std::string>& mine)
     {
-        ProgressRow row{name, {}, static_cast<int>(stems.size())};
+        ProgressRow row{name, {}, static_cast<int>(puzzles.size()), 0, {}, {}};
         for (const auto* set : sets)
-            row.solved.push_back(set ? static_cast<int>(std::count_if(stems.begin(), stems.end(), [&](const auto& s) { return set->count(s) > 0; })) : -1);
+            row.solved.push_back(set ? static_cast<int>(std::count_if(puzzles.begin(), puzzles.end(), [&](const auto& p) { return set->count(p.first) > 0; })) : -1);
+        for (const auto& [stem, p] : puzzles)
+        {
+            if (!p.open) { ++row.later; continue; }
+            if (p.difficulty < 1 || p.difficulty > kDifficulties) continue;
+            ++row.level_total[static_cast<size_t>(p.difficulty - 1)];
+            if (mine.count(stem)) ++row.level_solved[static_cast<size_t>(p.difficulty - 1)];
+        }
         return row;
     }
 
@@ -1977,17 +2037,20 @@ class GlimmithCoopNative : public CppUserModBase
         float size[2];
         paint_size(ctx, size);
         const float cols = static_cast<float>(m_progress_players.size());
-        const float lines = static_cast<float>(rows.size()) + 3.6f + (rest ? 1.0f : 0.0f);
+        const bool later = !m_progress_rows.empty() && m_progress_rows.back().later > 0;
+        const float lines = static_cast<float>(rows.size()) + 4.4f + (rest ? 1.0f : 0.0f) + (later ? 0.9f : 0.0f);
         const float line_h = (std::min)(40.0f, size[1] * 0.92f / lines);
-        const int32_t font = static_cast<int32_t>((std::min)(22.0f, line_h * 0.62f));
-        const float f = static_cast<float>(font), left = size[0] * 0.34f, room = size[0] * 0.64f;
-        const float total_w = f * 5;
-        const float col_w = (std::min)(f * 8, (room - f * 15 - total_w - f * 2) / cols);
+        const float left = size[0] * 0.34f, room = size[0] * 0.64f;
+        // Name, player columns (at least 4.5 wide), difficulties, puzzles and margins must fit.
+        const int32_t font = static_cast<int32_t>((std::min)({22.0f, line_h * 0.62f, room / (11.0f + 4.5f * cols + 3.8f * kDifficulties + 7.5f + 2)}));
+        const float f = static_cast<float>(font);
+        const float total_w = f * 7.5f, level_w = f * 3.8f, levels_w = level_w * kDifficulties;
+        const float col_w = (std::min)(f * 7, (room - f * 11 - levels_w - total_w - f * 2) / cols);
         // At least wide enough to cover the game's logo.
-        const float name_w = (std::max)(f * 15, size[0] * 0.46f - col_w * cols - total_w - f * 2);
-        const float w = name_w + col_w * cols + total_w + f * 2, h = line_h * lines;
+        const float name_w = (std::max)(f * 11, size[0] * 0.46f - col_w * cols - levels_w - total_w - f * 2);
+        const float w = name_w + col_w * cols + levels_w + total_w + f * 2, h = line_h * lines;
         const float x0 = left + (room - w) / 2, y0 = (size[1] - h) / 2;
-        const hud::Color paper{0.93f, 0.86f, 0.76f, 1}, ink{0.03f, 0.03f, 0.05f, 1}, faint{0.25f, 0.22f, 0.20f, 1};
+        const hud::Color paper{0.93f, 0.86f, 0.76f, 1}, ink{0.03f, 0.03f, 0.05f, 1}, faint{0.25f, 0.22f, 0.20f, 1}, done{0.0f, 0.22f, 0.10f, 1};
         // Positions are in UI units but a line's thickness is in pixels, whatever the UI scale.
         const float px = paint_scale(ctx);
         // A filled box is a stack of thin lines, overlapping so no gap can show between them. A
@@ -2006,8 +2069,10 @@ class GlimmithCoopNative : public CppUserModBase
         box(x0 - 3, y0 - 3, w + 6, h + 6, ink);
         box(x0, y0, w, h, paper);
         for (float x : {x0 - 1.5f, x0 + w + 1.5f}) m_wpainter.line(ctx, ctx_size, x, y0 - 1.5f, x, y0 + h + 1.5f, ink, 3 * px);
-        const float nx = x0 + f, cx = nx + name_w + col_w / 2, tx = nx + name_w + col_w * cols + total_w / 2 - f * 0.5f;
-        float y = y0 + line_h * 0.35f;
+        const float nx = x0 + f, cx = nx + name_w + col_w / 2, lx = nx + name_w + col_w * cols + level_w / 2, tx = nx + name_w + col_w * cols + levels_w + total_w / 2;
+        float y = y0 + line_h * 0.25f;
+        centred(cols > 1 ? L"Your puzzles by difficulty" : L"By difficulty", lx + level_w * (kDifficulties - 1) / 2.0f, y, faint);
+        y += line_h * 0.85f;
         write(L"Area", nx, y, faint);
         const size_t fit = static_cast<size_t>((std::max)(3.0f, col_w * 0.8f / (f * 0.71f)));
         for (size_t i = 0; i < m_progress_players.size(); ++i)
@@ -2017,13 +2082,19 @@ class GlimmithCoopNative : public CppUserModBase
             centred(name.size() > fit ? name.substr(0, fit - 1) + L"\u2026" : name, x, y, ink);
             box(x - col_w * 0.36f, y + line_h * 1.02f, col_w * 0.72f, 3, player_color(pid));
         }
+        for (int i = 0; i < kDifficulties; ++i) centred(std::to_wstring(i + 1), lx + level_w * static_cast<float>(i), y, ink);
         centred(L"Puzzles", tx, y, faint);
         y += line_h * 1.35f;
-        const auto row_out = [&](const ProgressRow& row) {
+        const auto row_out = [&](const ProgressRow& row, bool sum = false) { // the sums only have room for the solved count
             write(row.name, nx, y, ink);
             for (size_t i = 0; i < row.solved.size(); ++i)
                 centred(row.solved[i] < 0 ? L"?" : std::to_wstring(row.solved[i]), cx + col_w * static_cast<float>(i), y, row.solved[i] ? ink : faint);
-            centred(std::to_wstring(row.total), tx, y, faint);
+            for (size_t i = 0; i < row.level_total.size(); ++i)
+            {
+                const int have = row.level_solved[i], of = row.level_total[i];
+                if (of) centred(std::to_wstring(have) + (sum ? L"" : L"/" + std::to_wstring(of)), lx + level_w * static_cast<float>(i), y, have == of ? done : have ? ink : faint);
+            }
+            centred(std::to_wstring(row.total - row.later) + (row.later ? L" (+" + std::to_wstring(row.later) + L")" : L""), tx, y, faint);
             y += line_h;
         };
         for (const auto* row : rows) row_out(*row);
@@ -2035,7 +2106,8 @@ class GlimmithCoopNative : public CppUserModBase
         y += line_h * 0.22f;
         box(nx, y, w - f * 2, 1.5f, faint);
         y += line_h * 0.18f;
-        if (!m_progress_rows.empty()) row_out(m_progress_rows.back());
+        if (!m_progress_rows.empty()) row_out(m_progress_rows.back(), true);
+        if (later) write(L"(+) more puzzles that open later", nx, y - line_h * 0.05f, faint);
     }
 
     // ---------------- shared map view and walls ----------------
@@ -3354,14 +3426,17 @@ class GlimmithCoopNative : public CppUserModBase
             if (a[0] == "progress")
             {
                 refresh_progress(true);
-                std::vector<std::string> out;
+                std::vector<std::string> out, detail; // detail: name|open|later|solved/total per difficulty
                 for (const auto& row : m_progress_rows)
                 {
+                    std::string d = narrow(row.name) + "|" + std::to_string(row.total - row.later) + "|" + std::to_string(row.later);
+                    for (size_t i = 0; i < row.level_total.size(); ++i) d += "|" + std::to_string(row.level_solved[i]) + "/" + std::to_string(row.level_total[i]);
+                    detail.push_back(d);
                     std::string l = narrow(row.name);
                     for (int n : row.solved) l += "|" + std::to_string(n);
                     out.push_back(l + "|" + std::to_string(row.total));
                 }
-                return "{\"ok\":true,\"open\":" + std::string(m_progress_open ? "true" : "false") + ",\"shown\":" + (m_progress_overlay ? "true" : "false") + ",\"rows\":" + json_lines(out) + "}";
+                return "{\"ok\":true,\"open\":" + std::string(m_progress_open ? "true" : "false") + ",\"shown\":" + (m_progress_overlay ? "true" : "false") + ",\"rows\":" + json_lines(out) + ",\"detail\":" + json_lines(detail) + "}";
             }
             if (a[0] == "inject") inject_menu_buttons(escape);
             else if (a[0] == "show")
@@ -3698,6 +3773,33 @@ class GlimmithCoopNative : public CppUserModBase
             auto* fn = lib->GetFunctionByNameInChain(STR("ExecuteConsoleCommand"));
             if (!fn) return gcoop::json_error("no ExecuteConsoleCommand");
             return invoke(lib, fn, {hex(reinterpret_cast<uintptr_t>(pc)), cmd, hex(reinterpret_cast<uintptr_t>(pc))});
+        });
+
+        m_bridge.add("areas", "-> every region's goals and puzzles (stem, difficulty, category, unlocked, needed, position, opened puzzles)", [this](const Args&) {
+            std::vector<std::string> out;
+            for (auto* c : all_instances_of(STR("/Script/Geri.PuzzleCounter")))
+            {
+                auto i32 = [](UObject* o, const CharType* n) { auto* p = o->GetValuePtrByPropertyNameInChain<int32_t>(n); return p ? *p : -1; };
+                auto* cubes = find_prop(c, STR("prerequisites"));
+                if (!cubes) continue;
+                std::string l = narrow(c->GetName()) + "|" + std::to_string(i32(c, STR("minObjective"))) + "|" + std::to_string(i32(c, STR("silverObjective"))) + "|" + std::to_string(i32(c, STR("gildObjective")));
+                for (auto* cube : game::read_tarray<UObject*>(c, static_cast<size_t>(cubes->GetOffset_ForInternal())))
+                {
+                    if (!cube) continue;
+                    const int diff = cube_difficulty(cube);
+                    auto* root = ptr_prop(cube, STR("RootComponent"));
+                    auto* loc = find_prop(root, STR("RelativeLocation"));
+                    const float* xyz = loc ? reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(root) + loc->GetOffset_ForInternal()) : nullptr;
+                    auto* cat = cube->GetValuePtrByPropertyNameInChain<uint8_t>(STR("UnlockCategory"));
+                    l += "|" + puzzle_stem(puzzle_path(cube)) + "," + std::to_string(diff) + "," + std::to_string(cat ? *cat : -1) + "," + std::to_string(game::read<uint8_t>(reinterpret_cast<uintptr_t>(cube) + game::kCubeUnlocked)) + "," +
+                         std::to_string(i32(cube, STR("numPrerequisitesRequired"))) + "," + (xyz ? std::to_string(int(xyz[0])) + "," + std::to_string(int(xyz[1])) + "," + std::to_string(int(xyz[2])) : std::string("0,0,0")) + ",";
+                    if (auto* next = find_prop(cube, STR("puzzleUnlocks")))
+                        for (auto* n : game::read_tarray<UObject*>(cube, static_cast<size_t>(next->GetOffset_ForInternal())))
+                            if (n) l += puzzle_stem(puzzle_path(n)) + ";";
+                }
+                out.push_back(l);
+            }
+            return "{\"ok\":true,\"areas\":" + json_lines(out) + "}";
         });
 
         m_bridge.add("puzzles", "[filter] -> puzzle cubes on the map (path, address)", [](const Args& a) {
